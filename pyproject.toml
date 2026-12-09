@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "byteweave"
+version = "0.1.0"
+description = "ByteWeave: Tokenizer-Free 2-Stage Dynamic H-Net x Gated DeltaNet / Sparse MoE x GDN-Preserving MoD x Varlen JEPA"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+blackwell = [
+    "flash-linear-attention",
+    "torchao",
+]
+
+[project.scripts]
+byteweave-train = "byteweave.train:main"
+byteweave-selftest = "byteweave.selftest:main"
+byteweave-bench = "byteweave.bench_blackwell:main"
+
+[tool.setuptools.packages.find]
+include = ["byteweave*"]
+
+[tool.setuptools.package-data]
+byteweave = ["*.cpp"]

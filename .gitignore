@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.cache/
+
+# Checkpoints, datasets, logs, and local artifacts
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.jsonl
+*.log
+*.csv
+*.npy
+*.npz
+data/
+runs/
+results/
