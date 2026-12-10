@@ -24,6 +24,7 @@ from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .dataset import EOS_BYTE, PAD_BYTE, VOCAB_SIZE, build_subdoc_cu_seqlens
 from .kernels import (
+    HAS_TRITON,
     fast_byte_ce_zloss,
     safe_grouped_mm,
     triton_causal_chunk_plan,
@@ -33,11 +34,16 @@ from .kernels import (
     triton_moe_gather_top2,
     triton_swiglu_checkpointed,
     triton_varlen_conv4_silu,
+    triton_varlen_flash_attn,
 )
 
 try:
     from torch.nn.attention.varlen import varlen_attn as _torch_varlen_attn
-    HAS_VARLEN_ATTN = "window_size" in _inspect.signature(_torch_varlen_attn).parameters
+    _fa_avail = getattr(torch.backends.cuda, "is_flash_attention_available", lambda: True)
+    HAS_VARLEN_ATTN = (
+        ("window_size" in _inspect.signature(_torch_varlen_attn).parameters)
+        and bool(_fa_avail())
+    )
 except Exception:
     _torch_varlen_attn = None
     HAS_VARLEN_ATTN = False
@@ -473,6 +479,8 @@ def _varlen_attention(
             q, k, v, cu_i32, cu_i32, max_len, max_len,
             window_size=(window, 0), enable_gqa=(q.size(1) != k.size(1)),
         )
+    if HAS_TRITON and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and q.size(2) in (32, 64, 128):
+        return triton_varlen_flash_attn(q, k, v, cu_i32, window=window)
     outs = []
     rep = q.size(1) // k.size(1)
     cu_list = cu_i32.tolist()

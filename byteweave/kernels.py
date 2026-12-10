@@ -1442,3 +1442,393 @@ def fast_byte_ce_zloss(
     return _FusedByteLinearCEZLossFn.apply(
         h2, lm_weight, y, float(z_loss_coef), ign1, ign2, has_ignore, int(tile_size),
     )
+
+
+# ======================================================================================
+# 8. Triton Varlen Causal / Sliding-Window FlashAttention-2 (Windows & PyTorch 2.10+ Safe!)
+#    Zero Python loops, zero host syncs, zero LxL masks, native GQA + arbitrary window!
+# ======================================================================================
+
+if HAS_TRITON:
+    @triton.jit
+    def _varlen_fa_fwd_kernel(
+        Q_ptr, K_ptr, V_ptr, O_ptr, LSE_ptr, SS_ptr,
+        T,
+        stride_qt, stride_qh, stride_qd,
+        stride_kt, stride_kh, stride_kd,
+        stride_vt, stride_vh, stride_vd,
+        stride_ot, stride_oh, stride_od,
+        stride_lt, stride_lh,
+        sm_scale,
+        WINDOW: tl.constexpr,
+        GQA_REP: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        kv_h = pid_h // GQA_REP
+
+        q0 = pid_m * BLOCK_M
+        offs_m = q0 + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_m = offs_m < T
+
+        q = tl.load(
+            Q_ptr + offs_m[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :] * stride_qd,
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        q_ss = tl.load(SS_ptr + offs_m, mask=mask_m, other=0)
+        # Since seq_start is monotonically non-decreasing, seq_start[q0] lower-bounds all queries in tile
+        first_ss = tl.load(SS_ptr + tl.minimum(q0, T - 1))
+        if WINDOW > 0:
+            k_lo = tl.maximum(first_ss, q0 - WINDOW)
+        else:
+            k_lo = first_ss
+        k_hi = tl.minimum(T, q0 + BLOCK_M)
+
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+        qk_scale = sm_scale * 1.4426950408889634  # 1 / ln(2) for exp2
+
+        for k0 in range(k_lo, k_hi, BLOCK_N):
+            offs_n = k0 + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < k_hi
+            k = tl.load(
+                K_ptr + offs_n[:, None] * stride_kt + kv_h * stride_kh + offs_d[None, :] * stride_kd,
+                mask=mask_n[:, None],
+                other=0.0,
+            )
+            v = tl.load(
+                V_ptr + offs_n[:, None] * stride_vt + kv_h * stride_vh + offs_d[None, :] * stride_vd,
+                mask=mask_n[:, None],
+                other=0.0,
+            )
+            qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale
+            # Exact varlen causality: seq_start[t_q] <= t_k <= t_q (and t_q - t_k <= WINDOW if SWA)
+            valid = mask_n[None, :] & (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= q_ss[:, None])
+            if WINDOW > 0:
+                valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW)
+            qk = tl.where(valid, qk, -float("inf"))
+
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            has_val = m_ij > -1e30
+            m_safe = tl.where(has_val, m_ij, 0.0)
+            p = tl.where(valid, tl.math.exp2(tl.where(valid, qk - m_safe[:, None], -1e9)), 0.0)
+            alpha = tl.where(m_i > -1e30, tl.math.exp2(tl.where(m_i > -1e30, m_i - m_safe, -1e9)), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v, out_dtype=tl.float32)
+            m_i = m_ij
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        out = (acc * inv_l[:, None]).to(q.dtype)
+        lse = m_i + tl.math.log2(tl.maximum(l_i, 1e-20))
+        tl.store(
+            O_ptr + offs_m[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :] * stride_od,
+            out,
+            mask=mask_m[:, None],
+        )
+        tl.store(LSE_ptr + offs_m * stride_lt + pid_h * stride_lh, lse, mask=mask_m)
+
+    @triton.jit
+    def _varlen_fa_bwd_dq_kernel(
+        Q_ptr, K_ptr, V_ptr, DO_ptr, LSE_ptr, DELTA_ptr, DQ_ptr, SS_ptr,
+        T,
+        stride_qt, stride_qh, stride_qd,
+        stride_kt, stride_kh, stride_kd,
+        stride_vt, stride_vh, stride_vd,
+        stride_dot, stride_doh, stride_dod,
+        stride_lt, stride_lh,
+        stride_dqt, stride_dqh, stride_dqd,
+        sm_scale,
+        WINDOW: tl.constexpr,
+        GQA_REP: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        kv_h = pid_h // GQA_REP
+
+        q0 = pid_m * BLOCK_M
+        offs_m = q0 + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_m = offs_m < T
+
+        q = tl.load(Q_ptr + offs_m[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+        do = tl.load(DO_ptr + offs_m[:, None] * stride_dot + pid_h * stride_doh + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+        lse = tl.load(LSE_ptr + offs_m * stride_lt + pid_h * stride_lh, mask=mask_m, other=0.0)
+        delta = tl.load(DELTA_ptr + offs_m * stride_lt + pid_h * stride_lh, mask=mask_m, other=0.0)
+        q_ss = tl.load(SS_ptr + offs_m, mask=mask_m, other=0)
+
+        first_ss = tl.load(SS_ptr + tl.minimum(q0, T - 1))
+        if WINDOW > 0:
+            k_lo = tl.maximum(first_ss, q0 - WINDOW)
+        else:
+            k_lo = first_ss
+        k_hi = tl.minimum(T, q0 + BLOCK_M)
+
+        dq = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+        qk_scale = sm_scale * 1.4426950408889634
+
+        for k0 in range(k_lo, k_hi, BLOCK_N):
+            offs_n = k0 + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < k_hi
+            k = tl.load(K_ptr + offs_n[:, None] * stride_kt + kv_h * stride_kh + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+            v = tl.load(V_ptr + offs_n[:, None] * stride_vt + kv_h * stride_vh + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+
+            qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale
+            valid = mask_n[None, :] & (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= q_ss[:, None])
+            if WINDOW > 0:
+                valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW)
+            p = tl.where(valid, tl.math.exp2(tl.where(valid, qk - lse[:, None], -1e9)), 0.0)
+            dp = tl.dot(do, tl.trans(v), out_dtype=tl.float32)
+            ds = (p * (dp - delta[:, None]) * sm_scale).to(q.dtype)
+            dq = tl.dot(ds, k, dq, out_dtype=tl.float32)
+
+        tl.store(
+            DQ_ptr + offs_m[:, None] * stride_dqt + pid_h * stride_dqh + offs_d[None, :] * stride_dqd,
+            dq.to(q.dtype),
+            mask=mask_m[:, None],
+        )
+
+    @triton.jit
+    def _varlen_fa_bwd_dkv_kernel(
+        Q_ptr, K_ptr, V_ptr, DO_ptr, LSE_ptr, DELTA_ptr, DK_ptr, DV_ptr, SS_ptr, SE_ptr,
+        T,
+        stride_qt, stride_qh, stride_qd,
+        stride_kt, stride_kh, stride_kd,
+        stride_vt, stride_vh, stride_vd,
+        stride_dot, stride_doh, stride_dod,
+        stride_lt, stride_lh,
+        stride_dkt, stride_dkh, stride_dkd,
+        stride_dvt, stride_dvh, stride_dvd,
+        sm_scale,
+        WINDOW: tl.constexpr,
+        GQA_REP: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        # Zero-atomic dK/dV per query head (reduced across GQA_REP afterwards!)
+        pid_n = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        kv_h = pid_h // GQA_REP
+
+        k0 = pid_n * BLOCK_N
+        offs_n = k0 + tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_n = offs_n < T
+
+        k = tl.load(K_ptr + offs_n[:, None] * stride_kt + kv_h * stride_kh + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+        v = tl.load(V_ptr + offs_n[:, None] * stride_vt + kv_h * stride_vh + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+
+        # Since seq_end is monotonically non-decreasing, seq_end[min(T-1, k0+BN-1)] upper-bounds all attending queries
+        last_se = tl.load(SE_ptr + tl.minimum(k0 + BLOCK_N - 1, T - 1))
+        q_lo = k0
+        if WINDOW > 0:
+            q_hi = tl.minimum(last_se, k0 + BLOCK_N + WINDOW)
+        else:
+            q_hi = last_se
+        q_hi = tl.minimum(T, q_hi)
+
+        dk = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+        qk_scale = sm_scale * 1.4426950408889634
+
+        for q0 in range(q_lo, q_hi, BLOCK_M):
+            offs_m = q0 + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < q_hi
+            q = tl.load(Q_ptr + offs_m[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+            do = tl.load(DO_ptr + offs_m[:, None] * stride_dot + pid_h * stride_doh + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+            lse = tl.load(LSE_ptr + offs_m * stride_lt + pid_h * stride_lh, mask=mask_m, other=0.0)
+            delta = tl.load(DELTA_ptr + offs_m * stride_lt + pid_h * stride_lh, mask=mask_m, other=0.0)
+            q_ss = tl.load(SS_ptr + offs_m, mask=mask_m, other=0)
+
+            qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale
+            valid = mask_m[:, None] & mask_n[None, :] & (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= q_ss[:, None])
+            if WINDOW > 0:
+                valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW)
+            p = tl.where(valid, tl.math.exp2(tl.where(valid, qk - lse[:, None], -1e9)), 0.0)
+            dv = tl.dot(tl.trans(p.to(q.dtype)), do, dv, out_dtype=tl.float32)
+            dp = tl.dot(do, tl.trans(v), out_dtype=tl.float32)
+            ds = (p * (dp - delta[:, None]) * sm_scale).to(q.dtype)
+            dk = tl.dot(tl.trans(ds), q, dk, out_dtype=tl.float32)
+
+        tl.store(DK_ptr + offs_n[:, None] * stride_dkt + pid_h * stride_dkh + offs_d[None, :] * stride_dkd, dk.to(k.dtype), mask=mask_n[:, None])
+        tl.store(DV_ptr + offs_n[:, None] * stride_dvt + pid_h * stride_dvh + offs_d[None, :] * stride_dvd, dv.to(v.dtype), mask=mask_n[:, None])
+
+
+@torch.library.custom_op("byteweave::varlen_fa_fwd", mutates_args=())
+def _varlen_fa_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_i32: torch.Tensor,
+    window: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    qc = q.contiguous()
+    kc = k.contiguous()
+    vc = v.contiguous()
+    T, nh, hd = qc.shape
+    nkv = kc.size(1)
+    rep = nh // nkv
+    out = torch.empty_like(qc)
+    lse = torch.empty((T, nh), device=qc.device, dtype=torch.float32)
+    lens = (cu_i32[1:] - cu_i32[:-1]).long()
+    ss = torch.repeat_interleave(cu_i32[:-1], lens, output_size=T).to(torch.int32).contiguous()
+    se = torch.repeat_interleave(cu_i32[1:], lens, output_size=T).to(torch.int32).contiguous()
+    if T == 0:
+        return out, lse, ss, se
+    BM = 64
+    BN = 32 if hd >= 128 else 64
+    sm_scale = hd ** -0.5
+    grid = (triton.cdiv(T, BM), nh)
+    _varlen_fa_fwd_kernel[grid](
+        qc, kc, vc, out, lse, ss,
+        T,
+        qc.stride(0), qc.stride(1), qc.stride(2),
+        kc.stride(0), kc.stride(1), kc.stride(2),
+        vc.stride(0), vc.stride(1), vc.stride(2),
+        out.stride(0), out.stride(1), out.stride(2),
+        lse.stride(0), lse.stride(1),
+        sm_scale,
+        WINDOW=int(window),
+        GQA_REP=int(rep),
+        BLOCK_M=BM,
+        BLOCK_N=BN,
+        BLOCK_D=hd,
+        num_warps=4,
+        num_stages=1,
+    )
+    return out, lse, ss, se
+
+
+@_varlen_fa_fwd_op.register_fake
+def _varlen_fa_fwd_fake(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_i32: torch.Tensor, window: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    T, nh, _ = q.shape
+    return (
+        torch.empty_like(q),
+        torch.empty((T, nh), device=q.device, dtype=torch.float32),
+        torch.empty((T,), device=q.device, dtype=torch.int32),
+        torch.empty((T,), device=q.device, dtype=torch.int32),
+    )
+
+
+@torch.library.custom_op("byteweave::varlen_fa_bwd", mutates_args=())
+def _varlen_fa_bwd_op(
+    do: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    o: torch.Tensor,
+    lse: torch.Tensor,
+    ss: torch.Tensor,
+    se: torch.Tensor,
+    window: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    doc = do.contiguous()
+    qc = q.contiguous()
+    kc = k.contiguous()
+    vc = v.contiguous()
+    oc = o.contiguous()
+    lsec = lse.contiguous()
+    T, nh, hd = qc.shape
+    nkv = kc.size(1)
+    rep = nh // nkv
+    dq = torch.empty_like(qc)
+    if T == 0:
+        return dq, torch.empty_like(kc), torch.empty_like(vc)
+    delta = (oc.float() * doc.float()).sum(dim=-1).contiguous()
+    dk_h = torch.empty((T, nh, hd), device=qc.device, dtype=qc.dtype)
+    dv_h = torch.empty((T, nh, hd), device=qc.device, dtype=qc.dtype)
+
+    BM = 64
+    BN = 32 if hd >= 128 else 64
+    sm_scale = hd ** -0.5
+
+    _varlen_fa_bwd_dq_kernel[(triton.cdiv(T, BM), nh)](
+        qc, kc, vc, doc, lsec, delta, dq, ss,
+        T,
+        qc.stride(0), qc.stride(1), qc.stride(2),
+        kc.stride(0), kc.stride(1), kc.stride(2),
+        vc.stride(0), vc.stride(1), vc.stride(2),
+        doc.stride(0), doc.stride(1), doc.stride(2),
+        lsec.stride(0), lsec.stride(1),
+        dq.stride(0), dq.stride(1), dq.stride(2),
+        sm_scale,
+        WINDOW=int(window),
+        GQA_REP=int(rep),
+        BLOCK_M=BM,
+        BLOCK_N=BN,
+        BLOCK_D=hd,
+        num_warps=4,
+        num_stages=1,
+    )
+    _varlen_fa_bwd_dkv_kernel[(triton.cdiv(T, BN), nh)](
+        qc, kc, vc, doc, lsec, delta, dk_h, dv_h, ss, se,
+        T,
+        qc.stride(0), qc.stride(1), qc.stride(2),
+        kc.stride(0), kc.stride(1), kc.stride(2),
+        vc.stride(0), vc.stride(1), vc.stride(2),
+        doc.stride(0), doc.stride(1), doc.stride(2),
+        lsec.stride(0), lsec.stride(1),
+        dk_h.stride(0), dk_h.stride(1), dk_h.stride(2),
+        dv_h.stride(0), dv_h.stride(1), dv_h.stride(2),
+        sm_scale,
+        WINDOW=int(window),
+        GQA_REP=int(rep),
+        BLOCK_M=BM,
+        BLOCK_N=BN,
+        BLOCK_D=hd,
+        num_warps=4,
+        num_stages=1,
+    )
+    if rep > 1:
+        dk = dk_h.view(T, nkv, rep, hd).float().sum(dim=2).to(kc.dtype)
+        dv = dv_h.view(T, nkv, rep, hd).float().sum(dim=2).to(vc.dtype)
+    else:
+        dk, dv = dk_h, dv_h
+    return dq, dk, dv
+
+
+@_varlen_fa_bwd_op.register_fake
+def _varlen_fa_bwd_fake(
+    do: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+    o: torch.Tensor, lse: torch.Tensor, ss: torch.Tensor, se: torch.Tensor, window: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+
+def _varlen_fa_setup_context(ctx, inputs, output):
+    q, k, v, _cu_i32, window = inputs
+    o, lse, ss, se = output
+    ctx.save_for_backward(q, k, v, o, lse, ss, se)
+    ctx.window = int(window)
+
+
+def _varlen_fa_backward(ctx, do, _dlse, _dss, _dse):
+    q, k, v, o, lse, ss, se = ctx.saved_tensors
+    dq, dk, dv = _varlen_fa_bwd_op(do, q, k, v, o, lse, ss, se, ctx.window)
+    return dq, dk, dv, None, None
+
+
+_varlen_fa_fwd_op.register_autograd(_varlen_fa_backward, setup_context=_varlen_fa_setup_context)
+
+
+def triton_varlen_flash_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_i32: torch.Tensor,
+    window: int = -1,
+) -> torch.Tensor:
+    """Zero-sync Triton Varlen Causal / Sliding-Window FlashAttention-2 (CUDA BF16, hd in {32,64,128})."""
+    out, _, _, _ = _varlen_fa_fwd_op(q, k, v, cu_i32, int(window))
+    return out

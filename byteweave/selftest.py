@@ -5,6 +5,7 @@ import torch.nn.functional as F
 
 from .dataset import EOS_BYTE, PAD_BYTE, VOCAB_SIZE, build_subdoc_cu_seqlens
 from .kernels import (
+    HAS_TRITON,
     _flat_ema_pytorch_ref,
     fast_byte_ce_zloss,
     safe_grouped_mm,
@@ -15,6 +16,7 @@ from .kernels import (
     triton_moe_gather_top2,
     triton_swiglu_checkpointed,
     triton_varlen_conv4_silu,
+    triton_varlen_flash_attn,
 )
 from .modeling import (
     AuxLossFreeRouterController,
@@ -385,6 +387,47 @@ def test_utf8_gpu_dfa_exactness(device: str):
     print(f"[PASS] 10. 4KiB 8-State RFC-3629 UTF-8 GPU DFA ({device}): exact match across all lead/surrogate/4B states")
 
 
+def test_varlen_flash_attn(device: str):
+    if device != "cuda" or not HAS_TRITON:
+        print(f"[SKIP] 2b. Triton Varlen FlashAttention-2 ({device}: CUDA+Triton required)")
+        return
+    import math
+    torch.manual_seed(17)
+    lens = [1, 2, 13, 64, 65, 193]
+    cu = torch.tensor([0] + list(torch.cumsum(torch.tensor(lens), 0).tolist()), dtype=torch.int32, device=device)
+    T = int(cu[-1].item())
+    for (Hq, Hkv, D, win) in [(8, 2, 64, -1), (8, 4, 128, 128)]:
+        q = torch.randn(T, Hq, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+        k = torch.randn(T, Hkv, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+        v = torch.randn(T, Hkv, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+        do = torch.randn(T, Hq, D, device=device, dtype=torch.bfloat16)
+        qr, kr, vr = q.detach().clone().requires_grad_(True), k.detach().clone().requires_grad_(True), v.detach().clone().requires_grad_(True)
+        o = triton_varlen_flash_attn(q, k, v, cu, window=win)
+        o.backward(do)
+        rep = Hq // Hkv
+        outs = []
+        cu_l = cu.tolist()
+        for i in range(len(cu_l) - 1):
+            s, e = cu_l[i], cu_l[i + 1]
+            L = e - s
+            qi = qr[s:e].transpose(0, 1).unsqueeze(0).float()
+            ki = kr[s:e].repeat_interleave(rep, dim=1).transpose(0, 1).unsqueeze(0).float()
+            vi = vr[s:e].repeat_interleave(rep, dim=1).transpose(0, 1).unsqueeze(0).float()
+            sc = torch.matmul(qi, ki.transpose(-2, -1)) * (1.0 / math.sqrt(D))
+            row = torch.arange(L, device=device)[:, None]
+            col = torch.arange(L, device=device)[None, :]
+            mask = (col > row) | ((row - col) > win if win > 0 else torch.zeros_like(col > row))
+            p = torch.softmax(sc.masked_fill(mask, float("-inf")), dim=-1)
+            outs.append(torch.matmul(p, vi).squeeze(0).transpose(0, 1))
+        o_ref = torch.cat(outs, dim=0)
+        o_ref.backward(do.float())
+        for name, a, b in [("O", o, o_ref), ("dQ", q.grad, qr.grad), ("dK", k.grad, kr.grad), ("dV", v.grad, vr.grad)]:
+            assert torch.isfinite(a).all(), f"Varlen FA {name} non-finite!"
+            cos = F.cosine_similarity(a.float().reshape(-1), b.float().reshape(-1), dim=0).item()
+            assert cos > 0.9999, f"Varlen FA {name} mismatch (D={D}, win={win}): cos={cos:.6f}"
+    print(f"[PASS] 2b. Triton Varlen FlashAttention-2 Fwd+Bwd ({device}): exact GQA/SWA/multi-doc parity (cos > 0.9999)")
+
+
 def test_cpp_loader_if_available():
     tok_json = os.environ.get("BYTEWEAVE_TOKENIZER_JSON", "")
     data_root = os.environ.get("BYTEWEAVE_DATA_ROOT", "")
@@ -432,6 +475,7 @@ def main():
     print(f"=== Running Carbon & V6 ByteWeave Selftest on {dev} ===")
     test_ema_exactness(dev)
     test_varlen_conv4_silu(dev)
+    test_varlen_flash_attn(dev)
     test_moe_kernels_and_zero_expert(dev)
     test_fused_byte_linear_ce_zloss(dev)
     test_muon_syrk_ns4_and_sr_accum(dev)
