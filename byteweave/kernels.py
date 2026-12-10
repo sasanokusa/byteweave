@@ -1,14 +1,19 @@
-"""Custom zero-Python-overhead Triton kernels for ByteWeave & ByteWeave-H2.
+"""Custom zero-Python-overhead Triton kernels for ByteWeave.
 
-Carbon-audited & GB10-optimized kernel suite (ALL zero-graph-break / compile-safe):
+Carbon & V6 kernel suite (ALL zero-graph-break / compile-safe):
 1. `triton_varlen_conv4_silu`: Static-grid varlen 4-tap depthwise causal conv1d + SiLU (Fwd + Exact Bwd).
-   Replaces `fla_conv1d` to eliminate BOTH the `torch.compile` freed-memory crash AND 19 syncs / graph breaks!
-2. `triton_moe_combine_top2`: Zero-atomic coalesced Top-2 MoE unpermute + FP32 weighted reduce (Fwd + Exact Bwd).
-   Eliminates 2.85M random BF16 `atomicAdd`s per micro-batch across GB10's 273 GB/s LPDDR5X!
-3. `safe_grouped_mm`: Blackwell (`sm_121`) PyTorch #172439 guard zeroing `dW` for zero-token experts.
-4. `triton_flat_ema`: 2-level parallel chunked EMA scan (Fwd + Exact 2-level Bwd, zero cross-seq bleed).
-5. `triton_causal_chunk_plan`: Single-launch strictly-causal chunk planner (max_chunk_len + EOS flush).
-6. `fast_byte_ce_zloss`: L2-resident 32K tiled `torch.compile` byte LM head + CE + z-loss.
+2. `triton_moe_counting_sort_top2`: 2-pass 64-expert block-histogram counting sort (eliminates `histc` +
+   64-bit `argsort` + `inv_order` scatter -> 2 tiny kernels, zero host sync!).
+3. `triton_moe_gather_top2`: Coalesced MoE input gather with ZERO-atomic deterministic Top-2 backward `dx`
+   and ZERO saved `x`/`x_perm` activations!
+4. `triton_swiglu_checkpointed`: Fused BF16 SwiGLU forward + recomputing backward (eliminates intermediate
+   `silu(g)` / `sigmoid(g)` HBM allocations and cuts SwiGLU HBM IO in half).
+5. `triton_moe_combine_top2`: Zero-atomic coalesced Top-2 MoE unpermute + FP32 weighted reduce (Fwd + Bwd).
+6. `safe_grouped_mm`: Blackwell (`sm_120`/`sm_121`) PyTorch #172439 guard zeroing `dW` for zero-token experts.
+7. `triton_flat_ema`: 2-level parallel chunked EMA scan (Fwd + Exact 2-level Bwd, zero cross-seq bleed).
+8. `triton_causal_chunk_plan`: Single-launch strictly-causal chunk planner (max_chunk_len + EOS flush).
+9. `fast_byte_ce_zloss`: SRAM/L2-resident `V=260` (`256+16` register subtiles) Triton Fused Linear + CE +
+   z-loss autograd op — ZERO `[N, 260]` logits written to HBM in forward or backward (saves ~10 GB HBM/step).
 """
 from typing import Optional, Tuple
 
@@ -25,7 +30,6 @@ except Exception:
 
 # ======================================================================================
 # 1. Static-Grid Varlen 4-Tap Depthwise Causal Conv1d + SiLU (Forward + Exact Backward)
-#    Zero chunk_indices, zero CPU syncs, zero Dynamo graph breaks, single SRAM tile load!
 # ======================================================================================
 
 if HAS_TRITON:
@@ -48,7 +52,6 @@ if HAS_TRITON:
         w3 = tl.load(W_ptr + offs_c * stride_wc + 3 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
 
         t_start = pid_t * BLOCK_T
-        # Preload 3-step history before t_start (only valid within same sequence!)
         x_m3 = tl.zeros([BLOCK_C], dtype=tl.float32)
         x_m2 = tl.zeros([BLOCK_C], dtype=tl.float32)
         x_m1 = tl.zeros([BLOCK_C], dtype=tl.float32)
@@ -65,7 +68,6 @@ if HAS_TRITON:
             t = t_start + i
             if t < T:
                 st = tl.load(S_ptr + t)
-                # Reset history registers whenever a new sequence begins at t!
                 if t == st:
                     x_m3 = tl.zeros([BLOCK_C], dtype=tl.float32)
                     x_m2 = tl.zeros([BLOCK_C], dtype=tl.float32)
@@ -87,8 +89,6 @@ if HAS_TRITON:
         stride_dwt, stride_dwc, stride_dwk,
         BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr,
     ):
-        # Compute exact dpre[t] = dy[t] * dsilu(pre[t]) for t in [t_start..t_start+BLOCK_T+3),
-        # accumulate local dW[0..3] over [t_start..t_start+BLOCK_T), and write exact dx[t] in ONE pass!
         pid_t = tl.program_id(0)
         pid_c = tl.program_id(1)
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -117,14 +117,6 @@ if HAS_TRITON:
         dw2 = tl.zeros([BLOCK_C], dtype=tl.float32)
         dw3 = tl.zeros([BLOCK_C], dtype=tl.float32)
 
-        # Rolling dx accumulators for t-3, t-2, t-1, t:
-        # We process i = 0 .. BLOCK_T + 2; at step i (time t = t_start + i):
-        #   dpre(t) contributes:
-        #     w3 * dpre(t) -> dx[t]
-        #     w2 * dpre(t) -> dx[t-1] (only if t - 1 >= st)
-        #     w1 * dpre(t) -> dx[t-2] (only if t - 2 >= st)
-        #     w0 * dpre(t) -> dx[t-3] (only if t - 3 >= st)
-        #   When i >= 3, dx[t - 3] has received ALL 4 contributions -> store dx[t - 3]!
         dx_m3 = tl.zeros([BLOCK_C], dtype=tl.float32)
         dx_m2 = tl.zeros([BLOCK_C], dtype=tl.float32)
         dx_m1 = tl.zeros([BLOCK_C], dtype=tl.float32)
@@ -149,7 +141,6 @@ if HAS_TRITON:
                     dw2 += dpre * x_m1
                     dw3 += dpre * x0
 
-                # Backprop dpre(t) into valid past positions within the same sequence
                 if t - 3 >= st:
                     dx_m3 += w0 * dpre
                 if t - 2 >= st:
@@ -246,30 +237,312 @@ _conv4_silu_fwd_op.register_autograd(_conv4_backward, setup_context=_conv4_setup
 
 
 def triton_varlen_conv4_silu(x: torch.Tensor, weight: torch.Tensor, seq_start: torch.Tensor) -> torch.Tensor:
-    """Zero-graph-break varlen 4-tap depthwise causal conv1d + SiLU (CUDA Triton + exact CPU fallback)."""
-    if HAS_TRITON and x.is_cuda and x.dtype == torch.bfloat16 and weight.size(1) == 4:
+    """Zero-graph-break varlen causal depthwise conv1d + SiLU (fast K=4 CUDA Triton + exact general-K fallback)."""
+    K = weight.size(1)
+    if HAS_TRITON and x.is_cuda and x.dtype == torch.bfloat16 and K == 4:
         return _conv4_silu_fwd_op(x, weight, seq_start)
-    # Exact CPU / generic fallback
-    T, C = x.shape
+    T, _ = x.shape
     pos = torch.arange(T, device=x.device, dtype=torch.int64) - seq_start.long()
-    v1 = (pos >= 1).unsqueeze(-1)
-    v2 = (pos >= 2).unsqueeze(-1)
-    v3 = (pos >= 3).unsqueeze(-1)
-    x1 = torch.where(v1, torch.roll(x, 1, 0), 0.0)
-    x2 = torch.where(v2, torch.roll(x, 2, 0), 0.0)
-    x3 = torch.where(v3, torch.roll(x, 3, 0), 0.0)
-    pre = (
-        x3.float() * weight[:, 0].float()
-        + x2.float() * weight[:, 1].float()
-        + x1.float() * weight[:, 2].float()
-        + x.float() * weight[:, 3].float()
-    )
+    pre = x.float() * weight[:, K - 1].float()
+    for lag in range(1, K):
+        v = (pos >= lag).unsqueeze(-1)
+        x_lag = torch.where(v, torch.roll(x, lag, 0), 0.0)
+        pre = pre + x_lag.float() * weight[:, K - 1 - lag].float()
     return F.silu(pre).to(x.dtype)
 
 
 # ======================================================================================
-# 2. Zero-Atomic Coalesced Top-2 MoE Combine (Forward + Exact Zero-Atomic Backward)
-#    Eliminates 2.85M random BF16 atomicAdds/micro-batch across GB10's LPDDR5X!
+# 2. MoE Fast Counting-Sort Permute, Zero-Atomic Input Gather & Checkpointed Fused SwiGLU
+# ======================================================================================
+
+if HAS_TRITON:
+    @triton.jit
+    def _moe_block_hist_kernel(
+        IDX_ptr, BLK_CNT_ptr,
+        M, E: tl.constexpr, BLOCK_M: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        base = pid * BLOCK_M
+        offs = base + tl.arange(0, BLOCK_M)
+        mask = offs < M
+        ids = tl.load(IDX_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        for e in range(E):
+            c = tl.sum((ids == e).to(tl.int32), axis=0)
+            tl.store(BLK_CNT_ptr + pid * E + e, c)
+
+    @triton.jit
+    def _moe_block_scatter_map_kernel(
+        IDX_ptr, BASE_ptr, TOK_OUT_ptr, INV_OUT_ptr,
+        M, E: tl.constexpr, TOP_K: tl.constexpr, BLOCK_M: tl.constexpr,
+    ):
+        # Disjoint per-(block, expert) base offsets -> zero cross-block atomic contention!
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask = offs < M
+        ids = tl.load(IDX_ptr + offs, mask=mask, other=0).to(tl.int32)
+        dst = tl.atomic_add(BASE_ptr + pid * E + ids, 1, mask=mask)
+        tok = offs // TOP_K
+        tl.store(TOK_OUT_ptr + dst, tok.to(tl.int32), mask=mask)
+        tl.store(INV_OUT_ptr + offs, dst.to(tl.int32), mask=mask)
+
+    @triton.jit
+    def _moe_gather_fwd_kernel(
+        X_ptr, TOK_ptr, XP_ptr,
+        M, D,
+        stride_xt, stride_xd,
+        stride_xpm, stride_xpd,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        if pid_m >= M:
+            return
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        t = tl.load(TOK_ptr + pid_m)
+        val = tl.load(X_ptr + t * stride_xt + offs_d * stride_xd, mask=mask_d, other=0.0)
+        tl.store(XP_ptr + pid_m * stride_xpm + offs_d * stride_xpd, val, mask=mask_d)
+
+    @triton.jit
+    def _moe_gather_top2_bwd_kernel(
+        DXP_ptr, INV_ptr, DX_ptr,
+        T, D,
+        stride_dxpm, stride_dxpd,
+        stride_dxt, stride_dxd,
+        BLOCK_D: tl.constexpr,
+    ):
+        # Zero-atomic deterministic sum: dx[t] = dx_perm[inv[2t]] + dx_perm[inv[2t+1]]
+        pid_t = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        if pid_t >= T:
+            return
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        idx0 = tl.load(INV_ptr + pid_t * 2 + 0)
+        idx1 = tl.load(INV_ptr + pid_t * 2 + 1)
+        g0 = tl.load(DXP_ptr + idx0 * stride_dxpm + offs_d * stride_dxpd, mask=mask_d, other=0.0).to(tl.float32)
+        g1 = tl.load(DXP_ptr + idx1 * stride_dxpm + offs_d * stride_dxpd, mask=mask_d, other=0.0).to(tl.float32)
+        tl.store(DX_ptr + pid_t * stride_dxt + offs_d * stride_dxd, (g0 + g1).to(tl.bfloat16), mask=mask_d)
+
+    @triton.jit
+    def _swiglu_fwd_kernel(
+        GU_ptr, ACT_ptr,
+        M, I,
+        stride_gum, stride_gui,
+        stride_am, stride_ai,
+        BLOCK_I: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_i = tl.program_id(1)
+        if pid_m >= M:
+            return
+        offs_i = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+        mask_i = offs_i < I
+        g = tl.load(GU_ptr + pid_m * stride_gum + offs_i * stride_gui, mask=mask_i, other=0.0).to(tl.float32)
+        u = tl.load(GU_ptr + pid_m * stride_gum + (I + offs_i) * stride_gui, mask=mask_i, other=0.0).to(tl.float32)
+        act = (g * tl.sigmoid(g)) * u
+        tl.store(ACT_ptr + pid_m * stride_am + offs_i * stride_ai, act.to(tl.bfloat16), mask=mask_i)
+
+    @triton.jit
+    def _swiglu_bwd_kernel(
+        DACT_ptr, GU_ptr, DGU_ptr,
+        M, I,
+        stride_dam, stride_dai,
+        stride_gum, stride_gui,
+        stride_dgum, stride_dgui,
+        BLOCK_I: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_i = tl.program_id(1)
+        if pid_m >= M:
+            return
+        offs_i = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+        mask_i = offs_i < I
+        da = tl.load(DACT_ptr + pid_m * stride_dam + offs_i * stride_dai, mask=mask_i, other=0.0).to(tl.float32)
+        g = tl.load(GU_ptr + pid_m * stride_gum + offs_i * stride_gui, mask=mask_i, other=0.0).to(tl.float32)
+        u = tl.load(GU_ptr + pid_m * stride_gum + (I + offs_i) * stride_gui, mask=mask_i, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g)
+        silu_g = g * sig
+        dsilu = sig * (1.0 + g * (1.0 - sig))
+        dg = da * u * dsilu
+        du = da * silu_g
+        tl.store(DGU_ptr + pid_m * stride_dgum + offs_i * stride_dgui, dg.to(tl.bfloat16), mask=mask_i)
+        tl.store(DGU_ptr + pid_m * stride_dgum + (I + offs_i) * stride_dgui, du.to(tl.bfloat16), mask=mask_i)
+
+
+@torch.no_grad()
+def triton_moe_counting_sort_top2(
+    flat_idx: torch.Tensor,
+    n_experts: int,
+    top_k: int = 2,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-sync O(M) 2-pass Counting Sort returning (counts_i32 [E], offs_i32 [E], tok_ids_i32 [M], inv_order_i32 [M])."""
+    M = flat_idx.numel()
+    if HAS_TRITON and flat_idx.is_cuda and n_experts in (8, 16, 32, 64) and M > 0:
+        idx_i32 = flat_idx.to(torch.int32).contiguous()
+        BLOCK_M = 512
+        n_blk = triton.cdiv(M, BLOCK_M)
+        blk_cnt = torch.empty((n_blk, n_experts), device=flat_idx.device, dtype=torch.int32)
+        _moe_block_hist_kernel[(n_blk,)](idx_i32, blk_cnt, M, E=n_experts, BLOCK_M=BLOCK_M, num_warps=4)
+        counts = blk_cnt.sum(dim=0, dtype=torch.int32)
+        offs = counts.cumsum(0, dtype=torch.int32)
+        exp_starts = offs - counts
+        blk_bases = (exp_starts.unsqueeze(0) + blk_cnt.cumsum(0, dtype=torch.int32) - blk_cnt).contiguous()
+        tok_ids = torch.empty((M,), device=flat_idx.device, dtype=torch.int32)
+        inv_order = torch.empty((M,), device=flat_idx.device, dtype=torch.int32)
+        _moe_block_scatter_map_kernel[(n_blk,)](
+            idx_i32, blk_bases, tok_ids, inv_order, M, E=n_experts, TOP_K=top_k, BLOCK_M=BLOCK_M, num_warps=4,
+        )
+        return counts, offs, tok_ids, inv_order
+
+    counts_f = torch.histc(flat_idx.float(), bins=n_experts, min=0, max=n_experts - 1)
+    counts = counts_f.to(torch.int32)
+    offs = counts.cumsum(0).to(torch.int32)
+    order = torch.argsort(flat_idx.to(torch.int32), stable=False)
+    tok_ids = (order // top_k).to(torch.int32)
+    inv_order = torch.empty_like(order, dtype=torch.int32)
+    inv_order[order] = torch.arange(M, device=flat_idx.device, dtype=torch.int32)
+    return counts, offs, tok_ids, inv_order
+
+
+@torch.library.custom_op("pixel2b::moe_gather_top2_fwd", mutates_args=())
+def _moe_gather_top2_fwd_op(x: torch.Tensor, tok_ids: torch.Tensor, inv_order: torch.Tensor) -> torch.Tensor:
+    x_c = x.contiguous()
+    tok_c = tok_ids.to(torch.int32).contiguous()
+    M = tok_c.numel()
+    D = x_c.size(1)
+    xp = torch.empty((M, D), device=x_c.device, dtype=x_c.dtype)
+    if M == 0:
+        return xp
+    BD = 256 if D >= 256 else 128
+    _moe_gather_fwd_kernel[(M, triton.cdiv(D, BD))](
+        x_c, tok_c, xp, M, D,
+        x_c.stride(0), x_c.stride(1), xp.stride(0), xp.stride(1),
+        BLOCK_D=BD, num_warps=4,
+    )
+    return xp
+
+
+@_moe_gather_top2_fwd_op.register_fake
+def _moe_gather_top2_fwd_fake(x: torch.Tensor, tok_ids: torch.Tensor, inv_order: torch.Tensor) -> torch.Tensor:
+    return torch.empty((tok_ids.numel(), x.size(1)), device=x.device, dtype=x.dtype)
+
+
+@torch.library.custom_op("pixel2b::moe_gather_top2_bwd", mutates_args=())
+def _moe_gather_top2_bwd_op(dx_perm: torch.Tensor, inv_order: torch.Tensor, n_tokens: int) -> torch.Tensor:
+    dxp = dx_perm.contiguous()
+    inv = inv_order.to(torch.int32).contiguous()
+    D = dxp.size(1)
+    dx = torch.empty((n_tokens, D), device=dxp.device, dtype=dxp.dtype)
+    if n_tokens == 0:
+        return dx
+    BD = 256 if D >= 256 else 128
+    _moe_gather_top2_bwd_kernel[(n_tokens, triton.cdiv(D, BD))](
+        dxp, inv, dx, n_tokens, D,
+        dxp.stride(0), dxp.stride(1), dx.stride(0), dx.stride(1),
+        BLOCK_D=BD, num_warps=4,
+    )
+    return dx
+
+
+@_moe_gather_top2_bwd_op.register_fake
+def _moe_gather_top2_bwd_fake(dx_perm: torch.Tensor, inv_order: torch.Tensor, n_tokens: int) -> torch.Tensor:
+    return torch.empty((n_tokens, dx_perm.size(1)), device=dx_perm.device, dtype=dx_perm.dtype)
+
+
+def _moe_gather_setup_context(ctx, inputs, output):
+    x, _tok_ids, inv_order = inputs
+    # Notice: we do NOT save `x` or `x_perm` (output) — ONLY int32 `inv_order`! Saves 6*T*D bytes/layer!
+    ctx.save_for_backward(inv_order)
+    ctx.n_tokens = x.size(0)
+
+
+def _moe_gather_backward(ctx, dx_perm):
+    (inv_order,) = ctx.saved_tensors
+    dx = _moe_gather_top2_bwd_op(dx_perm, inv_order, ctx.n_tokens)
+    return dx, None, None
+
+
+_moe_gather_top2_fwd_op.register_autograd(_moe_gather_backward, setup_context=_moe_gather_setup_context)
+
+
+def triton_moe_gather_top2(x: torch.Tensor, tok_ids: torch.Tensor, inv_order: torch.Tensor) -> torch.Tensor:
+    """Zero-atomic MoE input gather saving 0 B of activation tensors for backward."""
+    if HAS_TRITON and x.is_cuda and x.dtype == torch.bfloat16 and inv_order.numel() == 2 * x.size(0):
+        return _moe_gather_top2_fwd_op(x, tok_ids, inv_order)
+    return x[tok_ids.long()]
+
+
+@torch.library.custom_op("pixel2b::swiglu_ckpt_fwd", mutates_args=())
+def _swiglu_ckpt_fwd_op(gu: torch.Tensor) -> torch.Tensor:
+    gu_c = gu.contiguous()
+    M, two_I = gu_c.shape
+    I = two_I // 2
+    act = torch.empty((M, I), device=gu_c.device, dtype=gu_c.dtype)
+    if M == 0:
+        return act
+    BI = 256 if I >= 256 else 128
+    _swiglu_fwd_kernel[(M, triton.cdiv(I, BI))](
+        gu_c, act, M, I,
+        gu_c.stride(0), gu_c.stride(1), act.stride(0), act.stride(1),
+        BLOCK_I=BI, num_warps=4,
+    )
+    return act
+
+
+@_swiglu_ckpt_fwd_op.register_fake
+def _swiglu_ckpt_fwd_fake(gu: torch.Tensor) -> torch.Tensor:
+    return torch.empty((gu.size(0), gu.size(1) // 2), device=gu.device, dtype=gu.dtype)
+
+
+@torch.library.custom_op("pixel2b::swiglu_ckpt_bwd", mutates_args=())
+def _swiglu_ckpt_bwd_op(d_act: torch.Tensor, gu: torch.Tensor) -> torch.Tensor:
+    da_c = d_act.contiguous()
+    gu_c = gu.contiguous()
+    M, two_I = gu_c.shape
+    I = two_I // 2
+    dgu = torch.empty_like(gu_c)
+    if M == 0:
+        return dgu
+    BI = 256 if I >= 256 else 128
+    _swiglu_bwd_kernel[(M, triton.cdiv(I, BI))](
+        da_c, gu_c, dgu, M, I,
+        da_c.stride(0), da_c.stride(1),
+        gu_c.stride(0), gu_c.stride(1),
+        dgu.stride(0), dgu.stride(1),
+        BLOCK_I=BI, num_warps=4,
+    )
+    return dgu
+
+
+@_swiglu_ckpt_bwd_op.register_fake
+def _swiglu_ckpt_bwd_fake(d_act: torch.Tensor, gu: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(gu)
+
+
+def _swiglu_setup_context(ctx, inputs, output):
+    (gu,) = inputs
+    ctx.save_for_backward(gu)
+
+
+def _swiglu_backward(ctx, d_act):
+    (gu,) = ctx.saved_tensors
+    return _swiglu_ckpt_bwd_op(d_act, gu)
+
+
+_swiglu_ckpt_fwd_op.register_autograd(_swiglu_backward, setup_context=_swiglu_setup_context)
+
+
+def triton_swiglu_checkpointed(gu: torch.Tensor) -> torch.Tensor:
+    """Fused SwiGLU forward/backward saving `gu` and eliminating intermediate `silu`/`sigmoid` HBM buffers."""
+    if HAS_TRITON and gu.is_cuda and gu.dtype == torch.bfloat16:
+        return _swiglu_ckpt_fwd_op(gu)
+    g, u = gu.chunk(2, dim=-1)
+    return F.silu(g) * u
+
+
+# ======================================================================================
+# 3. Zero-Atomic Coalesced Top-2 MoE Combine (Forward + Exact Zero-Atomic Backward)
 # ======================================================================================
 
 if HAS_TRITON:
@@ -307,8 +580,6 @@ if HAS_TRITON:
         stride_dwd, stride_dwt, stride_dwk,
         BLOCK_D: tl.constexpr,
     ):
-        # Zero-atomic backward: each slot idx0=inv[2t], idx1=inv[2t+1] is a unique bijection,
-        # so writing DYP[idx0] and DYP[idx1] has ZERO collisions and ZERO atomics!
         pid_t = tl.program_id(0)
         pid_d = tl.program_id(1)
         if pid_t >= T:
@@ -342,6 +613,8 @@ def _moe_combine_top2_fwd_op(y_perm: torch.Tensor, inv_order: torch.Tensor, top_
     T = w.size(0)
     D = yp.size(1)
     out = torch.empty((T, D), device=yp.device, dtype=yp.dtype)
+    if T == 0:
+        return out
     BD = 256 if D >= 256 else 128
     grid = (T, triton.cdiv(D, BD))
     _moe_combine_top2_fwd_kernel[grid](
@@ -367,6 +640,8 @@ def _moe_combine_top2_bwd_op(
     w = top_w.contiguous()
     T = w.size(0)
     D = yp.size(1)
+    if T == 0:
+        return torch.empty_like(yp), torch.empty_like(w)
     BD = 256 if D >= 256 else 128
     n_d = triton.cdiv(D, BD)
     dyp = torch.empty_like(yp)
@@ -402,10 +677,17 @@ def _moe_combine_backward(ctx, dout):
 _moe_combine_top2_fwd_op.register_autograd(_moe_combine_backward, setup_context=_moe_combine_setup_context)
 
 
-def triton_moe_combine_top2(y_perm: torch.Tensor, order: torch.Tensor, top_w: torch.Tensor) -> torch.Tensor:
-    """Zero-atomic coalesced Top-2 MoE unpermute + weighted combine (Fwd + Bwd)."""
-    inv_order = torch.empty_like(order)
-    inv_order[order] = torch.arange(order.numel(), device=order.device, dtype=order.dtype)
+def triton_moe_combine_top2(
+    y_perm: torch.Tensor,
+    order: Optional[torch.Tensor],
+    top_w: torch.Tensor,
+    inv_order: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-atomic coalesced Top-2 MoE unpermute + weighted combine (accepts precomputed `inv_order` to skip scatter!)."""
+    if inv_order is None:
+        assert order is not None, "Either `order` or `inv_order` must be provided"
+        inv_order = torch.empty_like(order)
+        inv_order[order] = torch.arange(order.numel(), device=order.device, dtype=order.dtype)
     if HAS_TRITON and y_perm.is_cuda and y_perm.dtype == torch.bfloat16 and top_w.size(1) == 2:
         return _moe_combine_top2_fwd_op(y_perm, inv_order, top_w)
     T, K = top_w.shape
@@ -414,24 +696,25 @@ def triton_moe_combine_top2(y_perm: torch.Tensor, order: torch.Tensor, top_w: to
 
 
 # ======================================================================================
-# 3. Blackwell (sm_121) Zero-Token-Expert Safe torch._grouped_mm (PyTorch #172439 fix!)
+# 4. Blackwell (sm_120/sm_121) Zero-Token-Expert Safe torch._grouped_mm (PyTorch #172439 fix!)
 # ======================================================================================
 
 class _SafeGroupedMM(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor, zero_mask: torch.Tensor):
-        # x: (M, K), w: (E, N, K) -> y = grouped_mm(x, w.transpose(1, 2), offs) : (M, N)
         ctx.save_for_backward(x, w, offs, zero_mask)
+        if x.size(0) == 0:
+            return x.new_zeros((0, w.size(1)))
         return torch._grouped_mm(x, w.transpose(1, 2), offs=offs)
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         x, w, offs, zero_mask = ctx.saved_tensors
+        if x.size(0) == 0:
+            return torch.zeros_like(x), torch.zeros_like(w), None, None
         dy_c = dy.contiguous()
         dx = torch._grouped_mm(dy_c, w, offs=offs)
-        # dW[e] = dy_e^T @ x_e : (E, N, K)
         dw = torch._grouped_mm(dy_c.transpose(0, 1), x, offs=offs)
-        # PyTorch #172439 Blackwell guard: explicitly zero dW for zero-token experts!
         dw = torch.where(zero_mask.view(-1, 1, 1), torch.zeros_like(dw), dw)
         return dx, dw, None, None
 
@@ -441,7 +724,7 @@ def safe_grouped_mm(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor, zero_m
 
 
 # ======================================================================================
-# 4. 2-Level Parallel Chunked Triton EMA Scan (Forward + Exact 2-Level Backward)
+# 5. 2-Level Parallel Chunked Triton EMA Scan (Forward + Exact 2-Level Backward)
 # ======================================================================================
 
 if HAS_TRITON:
@@ -599,7 +882,7 @@ if HAS_TRITON:
             tl.store(SUF_ptr + c * stride_cn + offs_d * stride_cd, cur, mask=mask_d)
 
     # ==================================================================================
-    # 5. Single-Launch Triton Strictly-Causal Chunk Planner
+    # 6. Single-Launch Triton Strictly-Causal Chunk Planner
     # ==================================================================================
     @triton.jit
     def _causal_chunk_plan_kernel(
@@ -620,7 +903,6 @@ if HAS_TRITON:
             raw_b = tl.load(B_RAW_ptr + t)
             is_pad = (tl.load(PAD_MASK_ptr + t) != 0) if has_pad_mask else False
             is_first = 1 if (t == start) else 0
-            # Never spawn forced max_chunk_len or after-EOS boundaries inside right-padded PAD tails (Carbon P0 D-1)
             hit_max = 1 if ((run_len >= max_chunk_len) and (not is_pad)) else 0
             force_after_eos = (prev_was_eos if (not is_pad) else 0) if has_eos_flush else 0
             b_now = 1 if ((raw_b != 0) or (is_first != 0) or (hit_max != 0) or (force_after_eos != 0)) else 0
@@ -799,45 +1081,346 @@ def triton_causal_chunk_plan(
 
 
 # ======================================================================================
-# 6. L2-Resident 32K Tiled Byte LM Head + Cross-Entropy + Z-Loss (Saves ~550 MB LPDDR5X)
+# 7. SRAM/L2-Resident V=260 Fused Linear + Cross-Entropy + Z-Loss (Zero Logit HBM Traffic!)
 # ======================================================================================
 
-def _tile_ce_zloss_unmasked(h_tile: torch.Tensor, w: torch.Tensor, y_tile: torch.Tensor, z_coef: float):
-    logits = F.linear(h_tile, w).float()
-    lse = torch.logsumexp(logits, dim=-1)
-    nll = lse - logits.gather(-1, y_tile.unsqueeze(-1)).squeeze(-1)
-    ce_sum = nll.sum()
-    if z_coef > 0.0:
-        z_sum = lse.pow(2).sum()
-        return ce_sum + z_coef * z_sum, ce_sum.detach()
-    return ce_sum, ce_sum.detach()
+if HAS_TRITON:
+    @triton.jit
+    def _byte_linear_ce_zloss_fwd_kernel(
+        H_ptr, W_ptr, Y_ptr, LSE_ptr,
+        CE_part_ptr, ZL_part_ptr, DEN_part_ptr,
+        N, V, D,
+        stride_hn, stride_hd,
+        stride_wv, stride_wd,
+        ign1, ign2,
+        has_ignore: tl.constexpr,
+        BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        """Computes exact FP32 logits [BLOCK_N, 256] + [BLOCK_N, 16] in registers, storing ONLY 1D LSE[N]."""
+        pid = tl.program_id(0)
+        offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        offs_vm = tl.arange(0, 256)
+        offs_vt = 256 + tl.arange(0, 16)
+        mask_vm = offs_vm < V
+        mask_vt = offs_vt < V
+
+        z_main = tl.zeros((BLOCK_N, 256), dtype=tl.float32)
+        z_tail = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
+
+        for d0 in range(0, D, BLOCK_D):
+            offs_d = d0 + tl.arange(0, BLOCK_D)
+            mask_d = offs_d < D
+            h_c = tl.load(
+                H_ptr + offs_n[:, None] * stride_hn + offs_d[None, :] * stride_hd,
+                mask=mask_n[:, None] & mask_d[None, :],
+                other=0.0,
+            )
+            wm_c = tl.load(
+                W_ptr + offs_vm[:, None] * stride_wv + offs_d[None, :] * stride_wd,
+                mask=mask_vm[:, None] & mask_d[None, :],
+                other=0.0,
+            )
+            z_main = tl.dot(h_c, tl.trans(wm_c), z_main)
+            if V > 256:
+                wt_c = tl.load(
+                    W_ptr + offs_vt[:, None] * stride_wv + offs_d[None, :] * stride_wd,
+                    mask=mask_vt[:, None] & mask_d[None, :],
+                    other=0.0,
+                )
+                z_tail = tl.dot(h_c, tl.trans(wt_c), z_tail)
+
+        z_main_m = tl.where(mask_vm[None, :], z_main, -float("inf"))
+        z_tail_m = tl.where(mask_vt[None, :], z_tail, -float("inf"))
+
+        m_val = tl.maximum(tl.max(z_main_m, axis=1), tl.max(z_tail_m, axis=1))
+        sum_exp = tl.sum(tl.exp(z_main_m - m_val[:, None]), axis=1) + tl.sum(tl.exp(z_tail_m - m_val[:, None]), axis=1)
+        lse = m_val + tl.log(sum_exp)
+        tl.store(LSE_ptr + offs_n, lse, mask=mask_n)
+
+        y = tl.load(Y_ptr + offs_n, mask=mask_n, other=ign1).to(tl.int32)
+        if has_ignore:
+            valid = mask_n & (y != ign1) & (y != ign2)
+        else:
+            valid = mask_n
+
+        oh_m = (offs_vm[None, :] == y[:, None]) & mask_vm[None, :]
+        oh_t = (offs_vt[None, :] == y[:, None]) & mask_vt[None, :]
+        zy = tl.sum(tl.where(oh_m, z_main, 0.0), axis=1) + tl.sum(tl.where(oh_t, z_tail, 0.0), axis=1)
+
+        nll = tl.where(valid, lse - zy, 0.0)
+        z2 = tl.where(valid, lse * lse, 0.0)
+
+        tl.store(CE_part_ptr + pid, tl.sum(nll, axis=0))
+        tl.store(ZL_part_ptr + pid, tl.sum(z2, axis=0))
+        tl.store(DEN_part_ptr + pid, tl.sum(valid.to(tl.float32), axis=0))
+
+    @triton.jit
+    def _byte_linear_ce_zloss_bwd_kernel(
+        H_ptr, W_ptr, Y_ptr, LSE_ptr,
+        DLOSS_ptr, DCE_ptr, DENOM_ptr,
+        DH_ptr, DW_part_ptr,
+        N, V, D,
+        stride_hn, stride_hd,
+        stride_wv, stride_wd,
+        stride_dhn, stride_dhd,
+        stride_dwp, stride_dwv, stride_dwd,
+        z_coef, ign1, ign2,
+        has_ignore: tl.constexpr,
+        BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        """Persistent zero-atomic backward using 64-wide V subtiles (<=36 KiB SRAM; Blackwell sm_120/sm_121 safe!)."""
+        pid = tl.program_id(0)
+        n_progs = tl.num_programs(0)
+        num_tiles = tl.cdiv(N, BLOCK_N)
+
+        d_loss = tl.load(DLOSS_ptr).to(tl.float32)
+        d_ce = tl.load(DCE_ptr).to(tl.float32)
+        denom = tl.maximum(tl.load(DENOM_ptr).to(tl.float32), 1.0)
+        ce_scale = (d_loss + d_ce) / denom
+        z2_scale = (2.0 * z_coef * d_loss) / denom
+
+        offs_v0 = tl.arange(0, 64)
+        offs_v1 = 64 + tl.arange(0, 64)
+        offs_v2 = 128 + tl.arange(0, 64)
+        offs_v3 = 192 + tl.arange(0, 64)
+        offs_vt = 256 + tl.arange(0, 16)
+        mask_v0 = offs_v0 < V
+        mask_v1 = offs_v1 < V
+        mask_v2 = offs_v2 < V
+        mask_v3 = offs_v3 < V
+        mask_vt = offs_vt < V
+
+        for tile_id in range(pid, num_tiles, n_progs):
+            offs_n = tile_id * BLOCK_N + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < N
+            y = tl.load(Y_ptr + offs_n, mask=mask_n, other=ign1).to(tl.int32)
+            if has_ignore:
+                valid = mask_n & (y != ign1) & (y != ign2)
+            else:
+                valid = mask_n
+
+            lse = tl.load(LSE_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            prob_mult = ce_scale + z2_scale * lse
+
+            z0 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            z1 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            z2 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            z3 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            zt = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
+            for d0 in range(0, D, BLOCK_D):
+                offs_d = d0 + tl.arange(0, BLOCK_D)
+                mask_d = offs_d < D
+                h_c = tl.load(
+                    H_ptr + offs_n[:, None] * stride_hn + offs_d[None, :] * stride_hd,
+                    mask=mask_n[:, None] & mask_d[None, :],
+                    other=0.0,
+                )
+                w0 = tl.load(W_ptr + offs_v0[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v0[:, None] & mask_d[None, :], other=0.0)
+                z0 = tl.dot(h_c, tl.trans(w0), z0)
+                w1 = tl.load(W_ptr + offs_v1[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v1[:, None] & mask_d[None, :], other=0.0)
+                z1 = tl.dot(h_c, tl.trans(w1), z1)
+                w2 = tl.load(W_ptr + offs_v2[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v2[:, None] & mask_d[None, :], other=0.0)
+                z2 = tl.dot(h_c, tl.trans(w2), z2)
+                w3 = tl.load(W_ptr + offs_v3[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v3[:, None] & mask_d[None, :], other=0.0)
+                z3 = tl.dot(h_c, tl.trans(w3), z3)
+                if V > 256:
+                    wt = tl.load(W_ptr + offs_vt[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_vt[:, None] & mask_d[None, :], other=0.0)
+                    zt = tl.dot(h_c, tl.trans(wt), zt)
+
+            g0 = tl.where(valid[:, None] & mask_v0[None, :], tl.exp(z0 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v0[None, :] == y[:, None]) & mask_v0[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            g1 = tl.where(valid[:, None] & mask_v1[None, :], tl.exp(z1 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v1[None, :] == y[:, None]) & mask_v1[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            g2 = tl.where(valid[:, None] & mask_v2[None, :], tl.exp(z2 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v2[None, :] == y[:, None]) & mask_v2[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            g3 = tl.where(valid[:, None] & mask_v3[None, :], tl.exp(z3 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v3[None, :] == y[:, None]) & mask_v3[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            gt = tl.where(valid[:, None] & mask_vt[None, :], tl.exp(zt - lse[:, None]) * prob_mult[:, None] - tl.where((offs_vt[None, :] == y[:, None]) & mask_vt[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+
+            # BF16 Tensor Core dgrad & wgrad with FP32 accumulators over 64-wide V subtiles (<=40 KiB SRAM, 2x TC throughput!)
+            for d0 in range(0, D, BLOCK_D):
+                offs_d = d0 + tl.arange(0, BLOCK_D)
+                mask_d = offs_d < D
+                h_c = tl.load(
+                    H_ptr + offs_n[:, None] * stride_hn + offs_d[None, :] * stride_hd,
+                    mask=mask_n[:, None] & mask_d[None, :],
+                    other=0.0,
+                )
+
+                w0 = tl.load(W_ptr + offs_v0[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v0[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g0, w0, out_dtype=tl.float32)
+                dw0_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v0[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v0[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v0[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g0), h_c, dw0_p, out_dtype=tl.float32), mask=mask_v0[:, None] & mask_d[None, :])
+
+                w1 = tl.load(W_ptr + offs_v1[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v1[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g1, w1, dh_c, out_dtype=tl.float32)
+                dw1_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v1[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v1[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v1[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g1), h_c, dw1_p, out_dtype=tl.float32), mask=mask_v1[:, None] & mask_d[None, :])
+
+                w2 = tl.load(W_ptr + offs_v2[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v2[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g2, w2, dh_c, out_dtype=tl.float32)
+                dw2_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v2[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v2[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v2[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g2), h_c, dw2_p, out_dtype=tl.float32), mask=mask_v2[:, None] & mask_d[None, :])
+
+                w3 = tl.load(W_ptr + offs_v3[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v3[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g3, w3, dh_c, out_dtype=tl.float32)
+                dw3_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v3[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v3[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v3[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g3), h_c, dw3_p, out_dtype=tl.float32), mask=mask_v3[:, None] & mask_d[None, :])
+
+                if V > 256:
+                    wt = tl.load(W_ptr + offs_vt[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_vt[:, None] & mask_d[None, :], other=0.0)
+                    dh_c = tl.dot(gt, wt, dh_c, out_dtype=tl.float32)
+                    dwt_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_vt[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_vt[:, None] & mask_d[None, :], other=0.0)
+                    tl.store(DW_part_ptr + pid * stride_dwp + offs_vt[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(gt), h_c, dwt_p, out_dtype=tl.float32), mask=mask_vt[:, None] & mask_d[None, :])
+
+                tl.store(
+                    DH_ptr + offs_n[:, None] * stride_dhn + offs_d[None, :] * stride_dhd,
+                    dh_c.to(tl.bfloat16),
+                    mask=mask_n[:, None] & mask_d[None, :],
+                )
 
 
-def _tile_ce_zloss_masked(
-    h_tile: torch.Tensor,
-    w: torch.Tensor,
-    y_tile: torch.Tensor,
-    z_coef: float,
-    ignore_index: int,
-    extra_ignore_index: int,
-):
-    logits = F.linear(h_tile, w).float()
-    valid = (y_tile != ignore_index) & (y_tile != extra_ignore_index)
-    # Safe index replacement (never maps -100 -> 0 with valid=True! Fixes Carbon P0 D-1)
-    y_safe = torch.where(valid, y_tile, torch.zeros_like(y_tile))
-    lse = torch.logsumexp(logits, dim=-1)
-    nll = lse - logits.gather(-1, y_safe.unsqueeze(-1)).squeeze(-1)
-    vf = valid.float()
-    ce_sum = (nll * vf).sum()
-    denom = vf.sum()
-    if z_coef > 0.0:
-        z_sum = (lse.pow(2) * vf).sum()
-        return ce_sum + z_coef * z_sum, ce_sum.detach(), denom
-    return ce_sum, ce_sum.detach(), denom
+class _FusedByteLinearCEZLossFn(torch.autograd.Function):
+    """SRAM/L2-resident Triton Fused Linear-CE-ZLoss (CUDA BF16) + zero-logit-leak tiled recomputing fallback."""
 
+    @staticmethod
+    def forward(
+        ctx,
+        h2: torch.Tensor,
+        w: torch.Tensor,
+        y: torch.Tensor,
+        z_coef: float,
+        ign1: int,
+        ign2: int,
+        has_ignore: bool,
+        tile_size: int,
+    ):
+        N, D = h2.shape
+        V = w.size(0)
+        use_triton_fused = (
+            HAS_TRITON
+            and h2.is_cuda
+            and h2.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
+            and V <= 272
+            and (D % 64 == 0)
+            and N > 0
+        )
+        ctx.use_triton_fused = use_triton_fused
+        ctx.z_coef = float(z_coef)
+        ctx.ign1 = int(ign1)
+        ctx.ign2 = int(ign2)
+        ctx.has_ignore = bool(has_ignore)
+        ctx.tile_size = int(tile_size)
 
-_COMPILED_TILE_UNMASKED = None
-_COMPILED_TILE_MASKED = None
+        if use_triton_fused:
+            hc = h2.contiguous()
+            wc = w.contiguous()
+            yc = y.contiguous()
+            BLOCK_N, BLOCK_D = 32, 64
+            n_tiles = triton.cdiv(N, BLOCK_N)
+            lse = torch.empty((N,), device=hc.device, dtype=torch.float32)
+            ce_part = torch.empty((n_tiles,), device=hc.device, dtype=torch.float32)
+            zl_part = torch.empty((n_tiles,), device=hc.device, dtype=torch.float32)
+            den_part = torch.empty((n_tiles,), device=hc.device, dtype=torch.float32)
+            _byte_linear_ce_zloss_fwd_kernel[(n_tiles,)](
+                hc, wc, yc, lse, ce_part, zl_part, den_part,
+                N, V, D,
+                hc.stride(0), hc.stride(1), wc.stride(0), wc.stride(1),
+                ctx.ign1, ctx.ign2,
+                has_ignore=ctx.has_ignore,
+                BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, num_warps=4, num_stages=1,
+            )
+            ce_sum = ce_part.sum()
+            zl_sum = zl_part.sum()
+            denom = den_part.sum().clamp(min=1.0) if ctx.has_ignore else torch.tensor(float(N), device=hc.device, dtype=torch.float32)
+            ctx.save_for_backward(hc, wc, yc, lse, denom)
+            tot_loss = (ce_sum + ctx.z_coef * zl_sum) / denom
+            ce_loss = (ce_sum / denom).detach()
+            return tot_loss, ce_loss
+
+        # Exact memory-bounded tiled forward in FP32 logits (matches backward logit precision exactly!)
+        ce_acc = h2.new_zeros((), dtype=torch.float32)
+        zl_acc = h2.new_zeros((), dtype=torch.float32)
+        den_acc = h2.new_zeros((), dtype=torch.float32)
+        wf = w.float()
+        for i in range(0, N, tile_size):
+            ht = h2[i : i + tile_size].float()
+            yt = y[i : i + tile_size].long()
+            logits = F.linear(ht, wf)
+            lse_t = torch.logsumexp(logits, dim=-1)
+            if has_ignore:
+                valid = (yt != ign1) & (yt != ign2)
+                y_safe = torch.where(valid, yt, torch.zeros_like(yt))
+                vf = valid.float()
+                nll = (lse_t - logits.gather(-1, y_safe.unsqueeze(-1)).squeeze(-1)) * vf
+                ce_acc = ce_acc + nll.sum()
+                if z_coef > 0.0:
+                    zl_acc = zl_acc + (lse_t.pow(2) * vf).sum()
+                den_acc = den_acc + vf.sum()
+            else:
+                nll = lse_t - logits.gather(-1, yt.unsqueeze(-1)).squeeze(-1)
+                ce_acc = ce_acc + nll.sum()
+                if z_coef > 0.0:
+                    zl_acc = zl_acc + lse_t.pow(2).sum()
+        denom = den_acc.clamp(min=1.0) if has_ignore else torch.tensor(float(max(N, 1)), device=h2.device, dtype=torch.float32)
+        ctx.save_for_backward(h2, w, y, denom)
+        return (ce_acc + z_coef * zl_acc) / denom, (ce_acc / denom).detach()
+
+    @staticmethod
+    def backward(ctx, d_loss: torch.Tensor, d_ce: torch.Tensor):
+        if ctx.use_triton_fused:
+            hc, wc, yc, lse, denom = ctx.saved_tensors
+            N, D = hc.shape
+            V = wc.size(0)
+            BLOCK_N, BLOCK_D = 64, 64
+            n_tiles = triton.cdiv(N, BLOCK_N)
+            # Keep DW_part compact (~12-19 MB) so it stays L2-resident on both GB10 (24 MB) and PRO 6000 (96 MB)
+            n_workers = min(n_tiles, 32 if D >= 384 else 48)
+            dh = torch.empty_like(hc)
+            dw_part = torch.zeros((n_workers, V, D), device=hc.device, dtype=torch.float32)
+            dl_c = d_loss.detach().to(torch.float32).contiguous()
+            dc_c = (d_ce.detach().to(torch.float32) if d_ce is not None else torch.zeros_like(dl_c)).contiguous()
+            _byte_linear_ce_zloss_bwd_kernel[(n_workers,)](
+                hc, wc, yc, lse, dl_c, dc_c, denom, dh, dw_part,
+                N, V, D,
+                hc.stride(0), hc.stride(1), wc.stride(0), wc.stride(1),
+                dh.stride(0), dh.stride(1),
+                dw_part.stride(0), dw_part.stride(1), dw_part.stride(2),
+                ctx.z_coef, ctx.ign1, ctx.ign2,
+                has_ignore=ctx.has_ignore,
+                BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, num_warps=4, num_stages=1,
+            )
+            dw = dw_part.sum(dim=0).to(wc.dtype)
+            return dh, dw, None, None, None, None, None, None
+
+        h2, w, y, denom = ctx.saved_tensors
+        N, D = h2.shape
+        V = w.size(0)
+        tile_size = ctx.tile_size
+        dl = d_loss.float() + (d_ce.float() if d_ce is not None else 0.0)
+        ce_scale = dl / denom
+        z2_scale = (2.0 * ctx.z_coef * d_loss.float()) / denom
+
+        dh = torch.empty_like(h2)
+        dw_acc = torch.zeros((V, D), device=w.device, dtype=torch.float32)
+        wf = w.float()
+        for i in range(0, N, tile_size):
+            ht = h2[i : i + tile_size].float()
+            yt = y[i : i + tile_size].long()
+            logits = F.linear(ht, wf)
+            lse_t = torch.logsumexp(logits, dim=-1, keepdim=True)
+            probs = torch.exp(logits - lse_t)
+            if ctx.has_ignore:
+                valid = (yt != ctx.ign1) & (yt != ctx.ign2)
+                y_safe = torch.where(valid, yt, torch.zeros_like(yt))
+                g = probs * (ce_scale + z2_scale * lse_t)
+                g.scatter_add_(1, y_safe.unsqueeze(-1), -ce_scale.expand(ht.size(0), 1))
+                g = g * valid.float().unsqueeze(-1)
+            else:
+                g = probs * (ce_scale + z2_scale * lse_t)
+                g.scatter_add_(1, yt.unsqueeze(-1), -ce_scale.expand(ht.size(0), 1))
+            dh[i : i + tile_size] = (g @ wf).to(h2.dtype)
+            dw_acc.addmm_(g.t(), ht)
+        return dh, dw_acc.to(w.dtype), None, None, None, None, None, None
 
 
 def fast_byte_ce_zloss(
@@ -850,48 +1433,12 @@ def fast_byte_ce_zloss(
     use_compile: bool = True,
     tile_size: int = 32768,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """L2-resident tiled byte CE + z-loss.
-
-    - ignore_index=None and extra_ignore_index=None: fast unmasked pretraining path (0% overhead).
-    - Otherwise: compiled masked path safely supporting SFT (-100) + PAD_BYTE simultaneously (Carbon P0 D-1).
-    """
-    global _COMPILED_TILE_UNMASKED, _COMPILED_TILE_MASKED
+    """SRAM/L2-resident fused byte Linear + CE + z-loss (zero `[N, 260]` logit materialization!)."""
     h2 = h.reshape(-1, h.size(-1))
     y = targets.reshape(-1)
-    N = h2.size(0)
-
-    if ignore_index is None and extra_ignore_index is None:
-        fn = _tile_ce_zloss_unmasked
-        if use_compile and h.is_cuda:
-            if _COMPILED_TILE_UNMASKED is None:
-                _COMPILED_TILE_UNMASKED = torch.compile(_tile_ce_zloss_unmasked)
-            fn = _COMPILED_TILE_UNMASKED
-        if N <= tile_size:
-            tot, ce = fn(h2, lm_weight, y, z_loss_coef)
-            return tot / N, ce / N
-        tot_acc = h2.new_zeros((), dtype=torch.float32)
-        ce_acc = h2.new_zeros((), dtype=torch.float32)
-        for i in range(0, N, tile_size):
-            t_loss, t_ce = fn(h2[i : i + tile_size], lm_weight, y[i : i + tile_size], z_loss_coef)
-            tot_acc = tot_acc + t_loss
-            ce_acc = ce_acc + t_ce
-        return tot_acc / N, ce_acc / N
-
-    ign1 = int(ignore_index) if ignore_index is not None else int(extra_ignore_index)
+    has_ignore = (ignore_index is not None) or (extra_ignore_index is not None)
+    ign1 = int(ignore_index) if ignore_index is not None else (int(extra_ignore_index) if extra_ignore_index is not None else -100)
     ign2 = int(extra_ignore_index) if extra_ignore_index is not None else ign1
-    fn_m = _tile_ce_zloss_masked
-    if use_compile and h.is_cuda:
-        if _COMPILED_TILE_MASKED is None:
-            _COMPILED_TILE_MASKED = torch.compile(_tile_ce_zloss_masked, dynamic=True)
-        fn_m = _COMPILED_TILE_MASKED
-
-    tot_acc = h2.new_zeros((), dtype=torch.float32)
-    ce_acc = h2.new_zeros((), dtype=torch.float32)
-    den_acc = h2.new_zeros((), dtype=torch.float32)
-    for i in range(0, N, tile_size):
-        t_loss, t_ce, t_den = fn_m(h2[i : i + tile_size], lm_weight, y[i : i + tile_size], z_loss_coef, ign1, ign2)
-        tot_acc = tot_acc + t_loss
-        ce_acc = ce_acc + t_ce
-        den_acc = den_acc + t_den
-    denom = den_acc.clamp(min=1.0)
-    return tot_acc / denom, ce_acc / denom
+    return _FusedByteLinearCEZLossFn.apply(
+        h2, lm_weight, y, float(z_loss_coef), ign1, ign2, has_ignore, int(tile_size),
+    )

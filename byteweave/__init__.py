@@ -8,19 +8,27 @@ from .dataset import (
     AsyncPinnedBytePrefetcher,
     FastMultiDomainByteDataset,
     FixedByteEvalSuite,
+    build_subdoc_cu_seqlens,
 )
 from .modeling import (
     AuxLossFreeRouterController,
     ByteWeaveBackbone,
     ByteWeaveConfig,
     ByteWeaveForCausalLM,
+    ByteWeaveIncrementalCache,
     PixelV4Backbone2B,
     PixelV4MoE2B,
     PixelV4MoEConfig,
+    get_utf8_dfa_tables,
 )
-from .muon import MuonWithAuxAdamW, split_params_for_muon
+from .muon import (
+    MuonWithAuxAdamW,
+    SRGradAccumulator,
+    compute_grad_norm_and_scale,
+    split_params_for_muon,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -31,12 +39,17 @@ __all__ = [
     "ByteWeaveConfig",
     "ByteWeaveBackbone",
     "ByteWeaveForCausalLM",
+    "ByteWeaveIncrementalCache",
     "AuxLossFreeRouterController",
+    "get_utf8_dfa_tables",
     "MuonWithAuxAdamW",
+    "SRGradAccumulator",
+    "compute_grad_norm_and_scale",
     "split_params_for_muon",
     "FastMultiDomainByteDataset",
     "AsyncPinnedBytePrefetcher",
     "FixedByteEvalSuite",
+    "build_subdoc_cu_seqlens",
     # Backward-compatible aliases
     "PixelV4MoEConfig",
     "PixelV4Backbone2B",
