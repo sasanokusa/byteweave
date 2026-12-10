@@ -2598,14 +2598,18 @@ class ByteWeaveForCausalLM(nn.Module):
             gen_bytes.append(nxt)
 
             while len(gen_bytes) < max_new_bytes:
-                # Enforce exact `eff_max_ctx` window when generation crosses `max_ctx_bytes` / `max_pos_cache`
+                # Once at `eff_max_ctx` sliding window, use 1 parallel forward pass instead of rebuilding cache byte-by-byte!
                 if ctx_len >= eff_max_ctx:
                     ctx_win = _slice_ctx(seq, eff_max_ctx)
                     inp_win = torch.tensor([ctx_win], device=dev, dtype=torch.long)
-                    logits_cur, cache = self.prefill_incremental_cache(inp_win)
-                    ctx_len = len(ctx_win)
+                    out_win = self.forward(inp_win, targets=None, compute_aux=False, use_compiled_ce=False)
+                    logits_cur = out_win["logits"][0, -1]
+                    _, dfa_nxt = get_utf8_dfa_tables(self.cfg.eos_byte, dev)
+                    dfa_st = 0
+                    for b_v in ctx_win:
+                        dfa_st = int(dfa_nxt[dfa_st, min(max(int(b_v), 0), 255)].item())
                     nxt, _ = self._sample_byte_probs(
-                        logits_cur[0], int(cache.utf8_dfa_state[0].item()),
+                        logits_cur, dfa_st,
                         allowed_lut, temperature, top_p, utf8_valid_mask,
                     )
                     if nxt == self.cfg.eos_byte:
