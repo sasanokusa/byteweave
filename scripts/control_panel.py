@@ -244,7 +244,7 @@ class ByteWeaveControlPanel:
             env = os.environ.copy()
             env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(RUN_DIR.parent / "inductor_cache"))
             env.setdefault("TRITON_CACHE_DIR", str(RUN_DIR.parent / "triton_cache"))
-            env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+            env["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128" if os.name == "nt" else "expandable_segments:True"
             env["BYTEWEAVE_INTERNAL_LOG"] = "1"
             cur_pp = env.get("PYTHONPATH", "")
             pp_parts = [p for p in cur_pp.split(os.pathsep) if p]

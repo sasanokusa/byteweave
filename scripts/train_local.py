@@ -530,7 +530,7 @@ def main():
     ap.add_argument("--grad_clip", type=float, default=1.0)
     ap.add_argument("--warmup_steps", type=int, default=250)
     ap.add_argument("--decay_frac", type=float, default=0.15)
-    ap.add_argument("--aux_bias_gamma", type=float, default=2e-3)
+    ap.add_argument("--aux_bias_gamma", type=float, default=1.5e-2)
 
     ap.add_argument("--log_every", type=int, default=5)
     ap.add_argument("--eval_every", type=int, default=150)
@@ -767,7 +767,7 @@ def main():
         if not control_path.exists():
             return "run"
         try:
-            return str(json.loads(control_path.read_text(encoding="utf-8")).get("command", "run")).lower()
+            return str(json.loads(control_path.read_text(encoding="utf-8-sig")).get("command", "run")).lower()
         except Exception:
             return "run"
 
