@@ -426,7 +426,7 @@ class RoPECache(nn.Module):
         inv_freq = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / rope_dim))
         pos = torch.arange(max_pos, dtype=torch.float32)
         freqs = torch.outer(pos, inv_freq)
-        # Store FP32 tables for exact incremental parity on CPU/FP32 and cast to target dtype on lookup
+        # Store compact BF16 tables and cast to target dtype on lookup
         self.register_buffer("cos_table", freqs.cos().to(torch.bfloat16), persistent=False)
         self.register_buffer("sin_table", freqs.sin().to(torch.bfloat16), persistent=False)
 
@@ -640,7 +640,8 @@ class VarlenLocalBlock(nn.Module):
         x_t = x_t + self.o_proj(o.reshape(B_act, self.nh * self.hd))
         r2 = self.post_norm(x_t)
         g, u = self.mlp_gu(r2).chunk(2, dim=-1)
-        return x_t + self.mlp_dn(F.silu(g) * u)
+        # Match triton_swiglu_checkpointed FP32 SiLU*u rounding before final cast to x_t.dtype
+        return x_t + self.mlp_dn((F.silu(g.float()) * u.float()).to(x_t.dtype))
 
 
 class VarlenLocalStack(nn.Module):
@@ -1262,9 +1263,18 @@ def _compute_utf8_cp_end_prior_impl(flat_ids: torch.Tensor, pos0: torch.Tensor, 
         & (b_m2 >= 0x80) & (b_m2 <= 0xBF)
         & (b_m3 >= 0xF0) & (b_m3 <= 0xF4)
     )
-    cp_end = is_ascii | end_2b | end_3b | end_4b
+    mb_end = end_2b | end_3b | end_4b
+    is_mb_mid = (b >= 0x80) & (b <= 0xF7) & (~mb_end)
     is_ws = (b == 0x20) | (b == 0x0A) | (b == 0x09) | (b == eos_byte)
-    return 0.65 * cp_end.float() + 0.35 * is_ws.float() - 0.85 * (~cp_end).float() - 0.15
+    # Script-balanced causal prior:
+    # - Exact zero-sum on 3-byte CJK chars (-0.35 - 0.35 + 0.70 = 0.00), firing at char completion (zero 1-char lag).
+    # - Near-zero mean on ASCII English/Code (+0.35 on whitespace/EOS, -0.08 on mid-word letters -> no over-splitting).
+    return (
+        0.70 * mb_end.float()
+        - 0.35 * is_mb_mid.float()
+        + 0.35 * is_ws.float()
+        - 0.08 * (is_ascii & (~is_ws)).float()
+    )
 
 
 _COMPILED_UTF8_PRIOR = None
@@ -1866,10 +1876,12 @@ class ByteWeaveForCausalLM(nn.Module):
         if self.cfg.jepa_action_cond and z_in_real is not None:
             zin_u = rms_norm_functional(z_in_real[:M].detach())
             pred_in = torch.cat([z_u[:-h], zin_u[h:]], dim=-1)
+            # Predict contextualized backbone delta (g2[t+h] - z2[t+h]) to prevent trivial z2->g2 residual identity shortcut
+            tgt = F.layer_norm((z_u[h:] - zin_u[h:]).detach().float(), (self.cfg.d_model,))
         else:
             pred_in = z_u[:-h]
+            tgt = F.layer_norm(z_u[h:].detach().float(), (self.cfg.d_model,))
         pred = F.layer_norm(self.jepa_pred(pred_in).float(), (self.cfg.d_model,))
-        tgt = F.layer_norm(z_u[h:].detach().float(), (self.cfg.d_model,))
         per_pair = F.smooth_l1_loss(pred, tgt, reduction="none").mean(dim=-1)
         vf = valid.float()
         return (per_pair * vf).sum() / vf.sum().clamp(min=1.0)
@@ -2318,8 +2330,14 @@ class ByteWeaveForCausalLM(nn.Module):
                     & (bm2 >= 0x80) & (bm2 <= 0xBF)
                     & (bm3 >= 0xF0) & (bm3 <= 0xF4)
                 )
-                cp_end = is_ascii | end2 | end3 | end4
-                utf8_p = 0.65 * cp_end.float() + 0.35 * is_ws.float() - 0.85 * (~cp_end).float() - 0.15
+                mb_end = end2 | end3 | end4
+                is_mb_mid = (b_long >= 0x80) & (b_long <= 0xF7) & (~mb_end)
+                utf8_p = (
+                    0.70 * mb_end.float()
+                    - 0.35 * is_mb_mid.float()
+                    + 0.35 * is_ws.float()
+                    - 0.08 * (is_ascii & (~is_ws)).float()
+                )
             else:
                 is_cont = (b_long >= 0x80) & (b_long <= 0xBF)
                 is_lead = (b_long >= 0xC0) & (b_long <= 0xF7)
@@ -2525,16 +2543,22 @@ class ByteWeaveForCausalLM(nn.Module):
                 seq = [self.cfg.eos_byte]
             gen_bytes: List[int] = []
 
+            eff_max_ctx = max(2, min(int(max_ctx_bytes), int(self.cfg.max_pos_cache)))
+
+            def _slice_ctx(raw_seq: List[int], limit: int) -> List[int]:
+                if len(raw_seq) <= limit:
+                    return list(raw_seq)
+                keep_n = max(1, limit - (1 if prepend_eos else 0))
+                win = raw_seq[-keep_n:]
+                k = 0
+                while k < len(win) and (win[k] & 0xC0) == 0x80:
+                    k += 1
+                trimmed = win[k:] if k < len(win) else win[-1:]
+                return ([self.cfg.eos_byte] if prepend_eos else []) + trimmed
+
             if not use_cache:
                 for _ in range(max_new_bytes):
-                    if len(seq) > max_ctx_bytes:
-                        win = seq[-(max_ctx_bytes - 1) :]
-                        k = 0
-                        while k < len(win) and (win[k] & 0xC0) == 0x80:
-                            k += 1
-                        ctx_seq = ([self.cfg.eos_byte] if prepend_eos else []) + win[k:]
-                    else:
-                        ctx_seq = seq
+                    ctx_seq = _slice_ctx(seq, eff_max_ctx)
                     inp = torch.tensor([ctx_seq], device=dev, dtype=torch.long)
                     out = self.forward(inp, targets=None, compute_aux=False, use_compiled_ce=False)
                     logits = out["logits"][0, -1, :256].float()
@@ -2558,10 +2582,12 @@ class ByteWeaveForCausalLM(nn.Module):
                     gen_bytes.append(nxt)
                 return bytes(gen_bytes).decode("utf-8", errors="replace")
 
-            # Fast 3-Tier Multi-Rate Incremental Cache Path + GPU UTF-8 8-state DFA
+            # Fast 3-Tier Multi-Rate Incremental Cache Path + GPU UTF-8 8-state DFA (strictly respects max_ctx_bytes!)
             allowed_lut, _ = get_utf8_dfa_tables(self.cfg.eos_byte, dev)
-            inp0 = torch.tensor([seq], device=dev, dtype=torch.long)
+            ctx_init = _slice_ctx(seq, eff_max_ctx)
+            inp0 = torch.tensor([ctx_init], device=dev, dtype=torch.long)
             logits_cur, cache = self.prefill_incremental_cache(inp0)
+            ctx_len = len(ctx_init)
             nxt, _ = self._sample_byte_probs(
                 logits_cur[0], int(cache.utf8_dfa_state[0].item()),
                 allowed_lut, temperature, top_p, utf8_valid_mask,
@@ -2572,10 +2598,12 @@ class ByteWeaveForCausalLM(nn.Module):
             gen_bytes.append(nxt)
 
             while len(gen_bytes) < max_new_bytes:
-                rem = max_new_bytes - len(gen_bytes)
-                if speculative_k <= 1 or rem <= 1:
-                    b_in = torch.tensor([gen_bytes[-1]], device=dev, dtype=torch.long)
-                    logits_cur, _ = self.step_bytes_incremental(b_in, cache, freeze_backbone=False)
+                # Enforce exact `eff_max_ctx` window when generation crosses `max_ctx_bytes` / `max_pos_cache`
+                if ctx_len >= eff_max_ctx:
+                    ctx_win = _slice_ctx(seq, eff_max_ctx)
+                    inp_win = torch.tensor([ctx_win], device=dev, dtype=torch.long)
+                    logits_cur, cache = self.prefill_incremental_cache(inp_win)
+                    ctx_len = len(ctx_win)
                     nxt, _ = self._sample_byte_probs(
                         logits_cur[0], int(cache.utf8_dfa_state[0].item()),
                         allowed_lut, temperature, top_p, utf8_valid_mask,
@@ -2586,22 +2614,34 @@ class ByteWeaveForCausalLM(nn.Module):
                     gen_bytes.append(nxt)
                     continue
 
-                # Intra-Chunk Self-Speculative Window (up to `win_k` steps):
-                # 1) Steps BEFORE `trig_s2` fires are 100% lossless (`max_diff == 0`) with zero rollback!
-                # 2) Once `trig_s2` fires at step `tau`, snapshot <600 KiB local tiers BEFORE step `tau`,
-                #    draft up to 3 post-boundary bytes (e.g. UTF-8 continuation bytes) with frozen `g2`,
-                #    then verify post-boundary bytes with true Stage-2 updates + exact rejection sampling!
-                win_k = min(int(speculative_k), rem)
+                rem = max_new_bytes - len(gen_bytes)
+                max_before_cap = eff_max_ctx - ctx_len
+                if speculative_k <= 1 or rem <= 1 or max_before_cap <= 1:
+                    b_in = torch.tensor([gen_bytes[-1]], device=dev, dtype=torch.long)
+                    logits_cur, _ = self.step_bytes_incremental(b_in, cache, freeze_backbone=False)
+                    ctx_len += 1
+                    nxt, _ = self._sample_byte_probs(
+                        logits_cur[0], int(cache.utf8_dfa_state[0].item()),
+                        allowed_lut, temperature, top_p, utf8_valid_mask,
+                    )
+                    if nxt == self.cfg.eos_byte:
+                        break
+                    seq.append(nxt)
+                    gen_bytes.append(nxt)
+                    continue
+
+                # Intra-Chunk Self-Speculative Window (bounded to stay within `eff_max_ctx`):
+                win_k = min(int(speculative_k), rem, max_before_cap)
                 hit_eos = False
                 j = 0
-                while j < win_k and len(gen_bytes) < max_new_bytes:
+                while j < win_k and len(gen_bytes) < max_new_bytes and ctx_len < eff_max_ctx:
                     snap_pre = cache.snapshot_local_tiers()
                     cur_byte = gen_bytes[-1]
                     b_in = torch.tensor([cur_byte], device=dev, dtype=torch.long)
                     logits_draft, trig_s2 = self.step_bytes_incremental(b_in, cache, freeze_backbone=True)
 
                     if not bool(trig_s2[0].item()):
-                        # Strictly inside chunk (`g2` constant) -> 100% exact without Backbone or rejection!
+                        ctx_len += 1
                         nxt, _ = self._sample_byte_probs(
                             logits_draft[0], int(cache.utf8_dfa_state[0].item()),
                             allowed_lut, temperature, top_p, utf8_valid_mask,
@@ -2613,8 +2653,7 @@ class ByteWeaveForCausalLM(nn.Module):
                         gen_bytes.append(nxt)
                         j += 1
                     else:
-                        # Boundary `tau` reached! Draft up to `over_k` post-boundary bytes with frozen `g2`
-                        over_k = min(3, max_new_bytes - len(gen_bytes))
+                        over_k = min(3, max_new_bytes - len(gen_bytes), eff_max_ctx - ctx_len)
                         draft_tokens: List[int] = []
                         draft_probs: List[Optional[torch.Tensor]] = []
                         for ob in range(over_k):
@@ -2630,12 +2669,12 @@ class ByteWeaveForCausalLM(nn.Module):
                             if cand == self.cfg.eos_byte:
                                 break
 
-                        # Restore Stage 0/1 to exact boundary `tau` and verify with true Stage-2 Backbone!
                         cache.restore_local_tiers(snap_pre)
                         feed_b = cur_byte
                         for idx_d, (cand, q_p) in enumerate(zip(draft_tokens, draft_probs)):
                             b_ver = torch.tensor([feed_b], device=dev, dtype=torch.long)
                             logits_true, _ = self.step_bytes_incremental(b_ver, cache, freeze_backbone=False)
+                            ctx_len += 1
                             dfa_st = int(cache.utf8_dfa_state[0].item())
                             if temperature <= 0.0:
                                 true_tok, _ = self._sample_byte_probs(
@@ -2668,7 +2707,7 @@ class ByteWeaveForCausalLM(nn.Module):
                             seq.append(final_tok)
                             gen_bytes.append(final_tok)
                             feed_b = final_tok
-                            if (not accepted) or len(gen_bytes) >= max_new_bytes:
+                            if (not accepted) or len(gen_bytes) >= max_new_bytes or ctx_len >= eff_max_ctx:
                                 break
                         break
                 if hit_eos:

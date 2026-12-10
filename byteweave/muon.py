@@ -255,7 +255,7 @@ def apply_wd_update_sr_(p: torch.Tensor, u: torch.Tensor, lr: float, wd: float, 
         grid = (triton.cdiv(n, BLOCK),)
         _bf16_wd_update_sr_kernel[grid](
             p, u_c, n,
-            float(1.0 - lr * wd), float(-step_scale), int(step_seed),
+            float(1.0 - lr * wd), float(-step_scale), int(step_seed) & 0x7FFFFFFF,
             BLOCK=BLOCK, num_warps=4,
         )
         return
@@ -282,7 +282,7 @@ def sr_add_bf16_(acc: torch.Tensor, g: torch.Tensor, scale: float = 1.0, seed: i
         n = acc.numel()
         BLOCK = 1024
         _bf16_sr_accum_kernel[(triton.cdiv(n, BLOCK),)](
-            acc, g_c, n, float(scale), int(seed), BLOCK=BLOCK, num_warps=4,
+            acc, g_c, n, float(scale), int(seed) & 0x7FFFFFFF, BLOCK=BLOCK, num_warps=4,
         )
         return
     if acc.dtype == torch.bfloat16:
@@ -318,7 +318,7 @@ class SRGradAccumulator:
                     def _hook(_p):
                         if param_ref.grad is not None:
                             self._step_counter += 1
-                            s = self._base_seed + self._step_counter * 1000003 + p_idx * 9973
+                            s = (self._base_seed + self._step_counter * 1000003 + p_idx * 9973) & 0x7FFFFFFF
                             sr_add_bf16_(acc_buf, param_ref.grad, scale=1.0, seed=s)
                             param_ref.grad = None
                     return _hook
@@ -353,7 +353,10 @@ def compute_grad_norm_and_scale(
     max_norm: float,
     eps: float = 1e-6,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Zero-sync FP32 global L2 norm + clip scale WITHOUT mutating `.grad` tensors in-place (saves 30 GB HBM/step on 7.5B!)."""
+    """Zero-sync FP32 global L2 norm + clip scale WITHOUT mutating `.grad` tensors in-place (saves 30 GB HBM/step on 7.5B!).
+
+    Pass `max_norm <= 0.0` to disable gradient clipping (returns `clip_scale = 1.0`).
+    """
     grads = [p.grad for p in parameters if p.grad is not None]
     if not grads:
         z = torch.zeros((), dtype=torch.float32)
@@ -399,23 +402,31 @@ def _ns4_cheb_syrk_impl(G: torch.Tensor, use_syrk: bool = True) -> torch.Tensor:
     if transposed:
         X = X.mT
     M = X.size(-2)
-    norm = X.float().norm(dim=(-2, -1), keepdim=True).add_(1e-7)
-    X = (X.float() / norm).to(work_dt)
+    raw_norm = X.float().norm(dim=(-2, -1), keepdim=True)
+    # Smoothly damp dead-expert tiny residuals (<1e-7) toward 0 instead of amplifying noise to unit norm
+    dead_scale = raw_norm / (raw_norm + 1e-7)
+    X = (X.float() / raw_norm.clamp(min=1e-7)).to(work_dt)
 
     # Use Triton SYRK on CUDA BF16 when M >= 128 (where lower-triangular tiling beats cuBLAS);
     # for small matrices or CPU, use native matmul with the exact same Chebyshev-L8 polynomial.
     run_syrk = bool(use_syrk and HAS_TRITON and X.is_cuda and work_dt == torch.bfloat16 and M >= 128)
 
-    # Step 0: compute A0 and A0^2, extract exact zero-matmul L8 Schatten upper bound s8 >= 1.01 * sigma_max(X0)
+    # Step 0: compute A0 and A0^2, extract underflow-proof zero-matmul L8 Schatten upper bound s8 >= 1.01 * sigma_max(X0)
     a0, b0, c0 = _CHEB4_L8_COEFFS[0]
     A0 = _bmm_syrk_op(X) if run_syrk else (X @ X.mT)
     A2 = _bmm_syrk_op(A0) if run_syrk else (A0 @ A0)
-    s8 = (1.01 * A2.float().pow(2).sum(dim=(-2, -1), keepdim=True).pow(0.125)).clamp(min=1e-6)
+    a2f = A2.float()
+    a2_max = a2f.abs().amax(dim=(-2, -1), keepdim=True)
+    safe_sc = a2_max.clamp(min=1e-30)
+    l8 = safe_sc.pow(0.25) * (a2f / safe_sc).pow(2).sum(dim=(-2, -1), keepdim=True).pow(0.125)
+    s8 = torch.where(a2_max > 0.0, 1.01 * l8, torch.ones_like(l8)).clamp(min=1e-6)
     s_inv = 1.0 / s8
-    s_inv3 = s_inv * s_inv * s_inv
-    s_inv5 = s_inv3 * s_inv * s_inv
-    B0 = (b0 * s_inv3 * A0.float() + c0 * s_inv5 * A2.float()).to(work_dt)
-    X = ((a0 * s_inv).to(work_dt) * X) + (B0 @ X)
+    s_inv2 = s_inv * s_inv
+    s_inv4 = s_inv2 * s_inv2
+    # Rescale X and A0/A2 to O(1) BEFORE forming B0 (prevents 30x BF16 catastrophic cancellation!)
+    X_s = (X.float() * s_inv).to(work_dt)
+    B0 = (b0 * s_inv2 * A0.float() + c0 * s_inv4 * a2f).to(work_dt)
+    X = (a0 * X_s.float() + (B0 @ X_s).float()).to(work_dt)
 
     # Steps 1..3: fused symmetric B = b * A + c * (A @ A) without materializing A^2!
     for a_t, b_t, c_t in _CHEB4_L8_COEFFS[1:]:
@@ -424,9 +435,10 @@ def _ns4_cheb_syrk_impl(G: torch.Tensor, use_syrk: bool = True) -> torch.Tensor:
             B = _bmm_syrk_poly_op(A, b_t, c_t)
         else:
             A = X @ X.mT
-            B = b_t * A + c_t * (A @ A)
-        X = a_t * X + (B @ X)
+            B = (b_t * A.float() + c_t * (A @ A).float()).to(work_dt)
+        X = (a_t * X.float() + (B @ X).float()).to(work_dt)
 
+    X = (X.float() * dead_scale).to(work_dt)
     if transposed:
         X = X.mT
     return X
@@ -488,7 +500,8 @@ def split_params_for_muon(model: torch.nn.Module) -> Tuple[list, list, list]:
             or (".r_q." in clean)
             or (".r_k." in clean)
             or (".span_gate." in clean)
-            or (".ngram_gate" in clean)
+            or clean.startswith("ngram_gate.")
+            or (".ngram_gate." in clean)
         )
         is_gate_up_3d = (p.ndim == 3) and clean.endswith(".gate_up_proj")
         is_down_3d = (p.ndim == 3) and clean.endswith(".down_proj")
@@ -549,6 +562,13 @@ class MuonWithAuxAdamW(Optimizer):
         super().__init__(groups, defaults)
         self._sr_step = 0
 
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore optimizer state while backfilling any newly added group defaults (V4/V5 checkpoint resume safe!)."""
+        super().load_state_dict(state_dict)
+        for group in self.param_groups:
+            for k, v in self.defaults.items():
+                group.setdefault(k, v)
+
     @torch.no_grad()
     def step(self, closure=None, grad_scale: Optional[torch.Tensor] = None):
         loss = None
@@ -564,13 +584,13 @@ class MuonWithAuxAdamW(Optimizer):
             wd = group["weight_decay"]
 
             if group["use_muon"]:
-                mom = group["momentum"]
-                nesterov = group["nesterov"]
-                m_bf16 = group["muon_momentum_bf16"]
-                use_c = group["compile_ns"]
-                do_split_gu = group["split_gate_up"]
-                ns_mode = group["ns_mode"]
-                use_syrk = group["use_syrk"]
+                mom = group.get("momentum", self.defaults["momentum"])
+                nesterov = group.get("nesterov", self.defaults["nesterov"])
+                m_bf16 = group.get("muon_momentum_bf16", self.defaults["muon_momentum_bf16"])
+                use_c = group.get("compile_ns", self.defaults["compile_ns"])
+                do_split_gu = group.get("split_gate_up", self.defaults["split_gate_up"])
+                ns_mode = group.get("ns_mode", self.defaults["ns_mode"])
+                use_syrk = group.get("use_syrk", self.defaults["use_syrk"])
 
                 buckets_2d: Dict[tuple, List[torch.Tensor]] = defaultdict(list)
                 params_3d: List[torch.Tensor] = []

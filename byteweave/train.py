@@ -164,7 +164,7 @@ def main():
     ap.add_argument("--sr_grad_accum", action="store_true")
     ap.add_argument("--ns_mode", type=str, default="cheb4_l8", choices=["cheb4_l8", "jordan5"])
     ap.add_argument("--no_split_gate_up", action="store_true")
-    ap.add_argument("--speculative_k", type=int, default=6)
+    ap.add_argument("--speculative_k", type=int, default=0, help=">1 enables experimental boundary rejection sampling; 0 uses pure 3-tier cache (fastest)")
 
     ap.add_argument("--data_root", type=str, default=os.environ.get("BYTEWEAVE_DATA_ROOT", "./data"))
     ap.add_argument("--synth_edu_dir", type=str, default=os.environ.get("BYTEWEAVE_SYNTH_EDU_DIR", ""))
@@ -183,7 +183,7 @@ def main():
     ap.add_argument("--adam_lr_scale", type=float, default=0.8)
     ap.add_argument("--min_lr_ratio", type=float, default=0.02)
     ap.add_argument("--wd", type=float, default=0.1)
-    ap.add_argument("--grad_clip", type=float, default=1.0)
+    ap.add_argument("--grad_clip", type=float, default=1.0, help="Global L2 gradient clip norm (<=0 disables clipping)")
     ap.add_argument("--warmup_steps", type=int, default=200)
     ap.add_argument("--decay_frac", type=float, default=0.15)
     ap.add_argument("--aux_bias_gamma", type=float, default=2e-3)
@@ -528,11 +528,19 @@ def main():
 
             if val_suite is not None and args.eval_every > 0 and (next_step % args.eval_every == 0):
                 ev_t0 = time.perf_counter()
-                # FixedByteEvalSuite uses constant (B, 4096) shapes -> keep compiled Backbone/LocalStacks active!
-                ev = val_suite.evaluate(
-                    model, device=dev, batch_size=min(args.micro_bs, 16),
-                    max_windows_per_domain=args.eval_windows,
-                )
+                # Swap to eager for eval when FP8 or MoD is active (avoids eval-only recompiles / data-dependent MoD eval shapes)
+                bb_eval_mod = model.backbone._orig_mod if hasattr(model.backbone, "_orig_mod") else model.backbone
+                need_eager_eval = bool(cfg.use_fp8 or bb_eval_mod.n_mod_layers > 0)
+                if need_eager_eval:
+                    model._swap_eager(True)
+                try:
+                    ev = val_suite.evaluate(
+                        model, device=dev, batch_size=min(args.micro_bs, 16),
+                        max_windows_per_domain=args.eval_windows,
+                    )
+                finally:
+                    if need_eager_eval:
+                        model._swap_eager(False)
                 jbl = {}
                 if args.jblimp_every > 0 and (next_step % args.jblimp_every == 0) and args.jblimp_path and os.path.exists(args.jblimp_path):
                     model._swap_eager(True)
@@ -578,7 +586,15 @@ def main():
 
         save_checkpoint(args.out, "latest", model, opt, router_ctrl, prefetcher, next_step, bytes_seen, src_tokens_seen, cfg)
         if val_suite is not None:
-            ev = val_suite.evaluate(model, device=dev, batch_size=min(args.micro_bs, 16), max_windows_per_domain=args.eval_windows)
+            bb_eval_mod = model.backbone._orig_mod if hasattr(model.backbone, "_orig_mod") else model.backbone
+            need_eager_eval = bool(cfg.use_fp8 or bb_eval_mod.n_mod_layers > 0)
+            if need_eager_eval:
+                model._swap_eager(True)
+            try:
+                ev = val_suite.evaluate(model, device=dev, batch_size=min(args.micro_bs, 16), max_windows_per_domain=args.eval_windows)
+            finally:
+                if need_eager_eval:
+                    model._swap_eager(False)
             ov = ev.get("_overall", {})
             print(f"[final_eval] AVG={ov.get('bpb', 0):.4f} JA={ov.get('ja_bpb', 0):.4f} EN={ov.get('en_bpb', 0):.4f} CODE={ov.get('code_bpb', 0):.4f}", flush=True)
     finally:

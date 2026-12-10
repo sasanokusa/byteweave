@@ -186,19 +186,56 @@ def test_fused_byte_linear_ce_zloss(device: str):
     assert loss_err < tol_l and ce_err < tol_l and dh_cos > 0.9995 and dw_cos > 0.9995, (
         f"Fused CE mismatch: loss_err={loss_err}, dh_cos={dh_cos}, dw_cos={dw_cos}"
     )
-    print(f"[PASS] 5. SRAM V=260 Fused Linear-CE-ZLoss ({device}): err={loss_err:.2e}, dh={dh_cos:.6f}, dw={dw_cos:.6f}")
+
+    # Also verify non-multiple-of-64 fallback path (D=80) matches FP32 autograd in both forward & backward!
+    h_fb = torch.randn(192, 80, device=device, dtype=dtype, requires_grad=True)
+    w_fb = torch.randn(260, 80, device=device, dtype=dtype, requires_grad=True)
+    h_fbr = h_fb.detach().clone().requires_grad_(True)
+    w_fbr = w_fb.detach().clone().requires_grad_(True)
+    y_fb = torch.randint(0, 256, (192,), device=device, dtype=torch.int32)
+    lf_ref = F.linear(h_fbr.float(), w_fbr.float())
+    lse_fb = torch.logsumexp(lf_ref, dim=-1)
+    ce_fbr = (lse_fb - lf_ref.gather(-1, y_fb.long().unsqueeze(-1)).squeeze(-1)).mean()
+    (ce_fbr + z_coef * lse_fb.pow(2).mean()).backward()
+    l_fb, _ = fast_byte_ce_zloss(h_fb, w_fb, y_fb, z_loss_coef=z_coef, tile_size=64)
+    l_fb.backward()
+    dh_fb_cos = F.cosine_similarity(h_fbr.grad.float().flatten(), h_fb.grad.float().flatten(), dim=0).item()
+    dw_fb_cos = F.cosine_similarity(w_fbr.grad.float().flatten(), w_fb.grad.float().flatten(), dim=0).item()
+    assert abs((ce_fbr + z_coef * lse_fb.pow(2).mean()).item() - l_fb.item()) < tol_l and dh_fb_cos > 0.9999 and dw_fb_cos > 0.9999
+    print(f"[PASS] 5. SRAM V=260 Fused Linear-CE-ZLoss ({device}): err={loss_err:.2e}, dh={dh_cos:.6f}, dw={dw_cos:.6f} (fb_cos={dh_fb_cos:.6f})")
 
 
 def test_muon_syrk_ns4_and_sr_accum(device: str):
     torch.manual_seed(17)
-    G = torch.randn(4, 128, 256, device=device, dtype=torch.bfloat16 if device == "cuda" else torch.float32)
+    dt = torch.bfloat16 if device == "cuda" else torch.float32
+    G = torch.randn(4, 128, 256, device=device, dtype=dt)
     U4 = zeropower_via_newtonschulz5(G, use_compile=False, mode="cheb4_l8", use_syrk=True).float()
     U5 = zeropower_via_newtonschulz5(G, use_compile=False, mode="jordan5", use_syrk=False).float()
     eye = torch.eye(128, device=device, dtype=torch.float32).unsqueeze(0)
     err4 = ((U4 @ U4.mT) - eye).pow(2).mean().sqrt().item()
     err5 = ((U5 @ U5.mT) - eye).pow(2).mean().sqrt().item()
     assert err4 < err5 and err4 < 0.08, f"Cheb4-L8 orthogonalization worse than expected: err4={err4}, err5={err5}"
-    print(f"[PASS] 6. Split-GateUp SYRK-NS4 Muon ({device}): cheb4_l8_rms={err4:.4f} < jordan5_rms={err5:.4f}")
+
+    # Dead-expert tiny-residual & zero-matrix underflow guard (must never produce NaN/Inf or amplify 1e-14 noise!)
+    for sc in (1e-12, 1e-13, 1e-14, 0.0):
+        u_dead = zeropower_via_newtonschulz5(G * sc, use_compile=False, mode="cheb4_l8", use_syrk=True).float()
+        assert torch.isfinite(u_dead).all().item(), f"Cheb4-L8 non-finite on dead expert scale={sc}"
+        assert u_dead.abs().max().item() < 1e-2, f"Cheb4-L8 amplified dead expert scale={sc}: max={u_dead.abs().max().item()}"
+
+    # Legacy V4/V5 optimizer checkpoint resume compatibility (missing split_gate_up / ns_mode / use_syrk keys)
+    p_m = torch.nn.Parameter(torch.randn(16, 16, device=device, dtype=dt))
+    p_a = torch.nn.Parameter(torch.randn(16, device=device, dtype=dt))
+    opt_old = MuonWithAuxAdamW([p_m], [], [p_a], lr=1e-3, compile_ns=False)
+    sd_legacy = opt_old.state_dict()
+    for pg in sd_legacy["param_groups"]:
+        for k in ("split_gate_up", "ns_mode", "use_syrk"):
+            pg.pop(k, None)
+    opt_new = MuonWithAuxAdamW([p_m], [], [p_a], lr=1e-3, compile_ns=False)
+    opt_new.load_state_dict(sd_legacy)
+    p_m.grad = torch.randn_like(p_m)
+    p_a.grad = torch.randn_like(p_a)
+    opt_new.step()
+    print(f"[PASS] 6. Split-GateUp SYRK-NS4 Muon ({device}): cheb4_l8_rms={err4:.4f} < jordan5_rms={err5:.4f} (dead-exp & legacy-resume OK)")
 
 
 def test_causal_chunk_planner(device: str):
@@ -236,7 +273,7 @@ def test_model_full_invariants_and_cache(stages: int, v6_mode: bool, device: str
     muon_p, ad_d, ad_nd = split_params_for_muon(model)
     muon_ids = {id(p) for p in muon_p}
     for n, p in model.named_parameters():
-        if n.endswith(".in_proj_ba.weight"):
+        if n.endswith(".in_proj_ba.weight") or n.startswith("ngram_gate.") or ".ngram_gate." in n:
             assert id(p) not in muon_ids, f"{n} leaked into Muon!"
         if n.endswith(".gate_up_proj") and p.ndim == 3:
             assert getattr(p, "_is_muon_gate_up", False), f"{n} missing _is_muon_gate_up tag!"
@@ -310,12 +347,16 @@ def test_model_full_invariants_and_cache(stages: int, v6_mode: bool, device: str
     m_stat = ctrl.step(decay_factor=1.0)
     assert m_stat["moe_entropy"] > 0.0
 
-    # Verify greedy decode parity: legacy uncached == 3-tier cached == intra-chunk self-speculative!
+    # Verify greedy decode parity: legacy uncached == 3-tier cached == intra-chunk self-speculative,
+    # including when prompt + generation crosses `max_ctx_bytes`!
     g_ref = model.generate_text("日本AI", max_new_bytes=18, temperature=0.0, use_cache=False)
     g_cac = model.generate_text("日本AI", max_new_bytes=18, temperature=0.0, use_cache=True, speculative_k=0)
     g_spc = model.generate_text("日本AI", max_new_bytes=18, temperature=0.0, use_cache=True, speculative_k=6)
+    g_cap_ref = model.generate_text("0123456789abcdefghij", max_new_bytes=8, temperature=0.0, max_ctx_bytes=12, use_cache=False)
+    g_cap_cac = model.generate_text("0123456789abcdefghij", max_new_bytes=8, temperature=0.0, max_ctx_bytes=12, use_cache=True, speculative_k=0)
     if dtype == torch.float32:
         assert g_ref == g_cac == g_spc, f"Greedy parity mismatch: ref={g_ref!r}, cac={g_cac!r}, spc={g_spc!r}"
+        assert g_cap_ref == g_cap_cac, f"max_ctx_bytes parity mismatch: ref={g_cap_ref!r}, cac={g_cap_cac!r}"
     else:
         assert g_cac == g_spc, f"Speculative greedy mismatch: cac={g_cac!r}, spc={g_spc!r}"
     assert model.training

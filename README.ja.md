@@ -33,14 +33,14 @@
 ### 主な技術・システム上の特徴
 
 - **ゼロパディング Varlen & SRAM 完全融合カーネル（[`byteweave/kernels.py`](byteweave/kernels.py), [`byteweave/modeling.py`](byteweave/modeling.py)）**:
-  - `V=260` `lm_head.weight`（`195 KiB`）の L2 完全常駐性を活かした単一パス **Fused Linear-CE-ZLoss**（`256 + 16` レジスタ分割で `1D lse[N]` のみ保存、出力ヘッド HBM 通信量を `87.4%`・1グローバルバッチあたり約 `10 GB` 削減）、64 Expert 2パス **Triton Counting-Sort ＋ ゼロアトミック Gather/Combine**、再計算型 **Checkpointed SwiGLU**、静的グリッド `triton_varlen_conv4_silu`、Blackwell (`sm_120`/`sm_121`) `safe_grouped_mm` ガード、2段並列厳密 `triton_flat_ema`、単一起動 `triton_causal_chunk_plan` を実装。
+  - `V=260` `lm_head.weight`（`195 KiB`）の L2 常駐性を活かした単一パス **Fused Linear-CE-ZLoss**（Blackwell 99 KiB 共有メモリ内に収まる `64` 幅 V サブタイル BF16 Tensor Core / FP32 累積逆伝播、`1D lse[N]` のみ保存し `[N, 260]` ロジットの HBM 書き出し 0 B）、64 Expert 2パス **Triton Counting-Sort ＋ ゼロアトミック Gather/Combine**、融合 **BF16 SwiGLU**（`triton_swiglu_checkpointed`）、静的グリッド `triton_varlen_conv4_silu`、Blackwell (`sm_120`/`sm_121`) `safe_grouped_mm` ガード、2段並列厳密 `triton_flat_ema`、単一起動 `triton_causal_chunk_plan` を実装。
   - `total_m` 実チャンク数に厳密較正された Selective MoD（ダミーテールによる選択枠の水増しを排除しつつ静的 `k_buf` 形状で Dynamo 再コンパイルゼロを維持）。
 - **Split-GateUp SYRK-NS4 Muon ＆ 無偏 BF16 確率的丸め勾配蓄積（[`byteweave/muon.py`](byteweave/muon.py)）**:
   - `.gate_up_proj` のゼロコピー `(E, 2I, D) -> (2E, I, D)` 分割直交化 ＋ 下三角のみ計算する Triton バッチ化 `SYRK`（`A = X @ X.mT` および `B = bA + cA²`）＋ **`$L_8$` シャッテン上界動的スケーリング付き 4段 Chebyshev-Remez 多項式** により、Expert Newton-Schulz FLOPs を **`2.48〜3.42倍` 削減** しつつ直交化誤差を 5段 Jordan 比 `3〜5分の1` に低減。
   - `.grad` のインプレース書き換えを省略するゼロ同期 `compute_grad_norm_and_scale` と、追加 VRAM `+0 GB` で BF16 マイクロバッチ加算の桁落ちを防ぐ `SRGradAccumulator`（`--sr_grad_accum`）を搭載。
 - **3層マルチレート・インクリメンタル推論キャッシュ ＆ 無損失自己投機的デコーディング**:
   - `ByteWeaveIncrementalCache` により、Stage 0 は毎バイト `O(1)` リング更新、Stage 1 は `b_real0` 発火時のみ（約 `1/3` 頻度）、重い 20/24層バックボーンは **`b_real0 & b_real1` 同時発火時のみ（約 `9.6` バイトに1回）** 起動。`128 KiB` UTF-8 コンテキスト時の総キャッシュ容量は **`37.8 MiB`（`2B`）/ `94.4 MiB`（`7.5B`）**（同規模 3:1 Hybrid BPE 比 `2.25倍`、Full-Attn BPE 比 `8.5倍` 省メモリ）で並列 `forward` と厳密一致します。
-  - `4 KiB` の 8状態 RFC-3629 UTF-8 GPU DFA テーブルと、チャンク内ロールバックゼロ・境界跨ぎのみ `<600 KiB` 局所スナップショット＋厳密棄却サンプリングを行う **Intra-Chunk Self-Speculative Decoding**（`speculative_k=6`）を内蔵。
+  - `4 KiB` の 8状態 RFC-3629 UTF-8 GPU DFA テーブルと、オプションの無損失 **Intra-Chunk Self-Speculative Decoding**（`speculative_k > 0`。既定の `speculative_k=0` はチャンク内で Stage 2 を呼ばない純 3層マルチレートキャッシュを使用）を内蔵。
 - **SFT・GRPO / RLVR に標準対応**:
   - SFT プロンプト `-100` マスクと `PAD_BYTE` 右パディングの同時処理およびパディング領域のダミーチャンク生成 `0` 抑制。
   - `model.freeze_routers_for_rl()` により、GRPO/PPO 重要度サンプリング比に必要な **学習時・推論時ログ確率の厳密一致（`max_diff = 0.00e+00`）** を保証。

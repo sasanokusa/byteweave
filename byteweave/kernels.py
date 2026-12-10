@@ -6,8 +6,8 @@ Carbon & V6 kernel suite (ALL zero-graph-break / compile-safe):
    64-bit `argsort` + `inv_order` scatter -> 2 tiny kernels, zero host sync!).
 3. `triton_moe_gather_top2`: Coalesced MoE input gather with ZERO-atomic deterministic Top-2 backward `dx`
    and ZERO saved `x`/`x_perm` activations!
-4. `triton_swiglu_checkpointed`: Fused SwiGLU forward + activation-recomputing backward (saves 50% HBM IO
-   and eliminates `act [2T, I]` activation VRAM across all 20-24 MoE layers).
+4. `triton_swiglu_checkpointed`: Fused BF16 SwiGLU forward + recomputing backward (eliminates intermediate
+   `silu(g)` / `sigmoid(g)` HBM allocations and cuts SwiGLU HBM IO in half).
 5. `triton_moe_combine_top2`: Zero-atomic coalesced Top-2 MoE unpermute + FP32 weighted reduce (Fwd + Bwd).
 6. `safe_grouped_mm`: Blackwell (`sm_120`/`sm_121`) PyTorch #172439 guard zeroing `dW` for zero-token experts.
 7. `triton_flat_ema`: 2-level parallel chunked EMA scan (Fwd + Exact 2-level Bwd, zero cross-seq bleed).
@@ -534,7 +534,7 @@ _swiglu_ckpt_fwd_op.register_autograd(_swiglu_backward, setup_context=_swiglu_se
 
 
 def triton_swiglu_checkpointed(gu: torch.Tensor) -> torch.Tensor:
-    """Fused SwiGLU saving ONLY `gu` (not `act`), cutting MoE FFN activation VRAM & HBM IO by 50%."""
+    """Fused SwiGLU forward/backward saving `gu` and eliminating intermediate `silu`/`sigmoid` HBM buffers."""
     if HAS_TRITON and gu.is_cuda and gu.dtype == torch.bfloat16:
         return _swiglu_ckpt_fwd_op(gu)
     g, u = gu.chunk(2, dim=-1)
@@ -1170,7 +1170,7 @@ if HAS_TRITON:
         has_ignore: tl.constexpr,
         BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
     ):
-        """Persistent zero-atomic backward: recomputes logits from L2-resident 195KB W + saved LSE, outputs DH & DW_part."""
+        """Persistent zero-atomic backward using 64-wide V subtiles (<=36 KiB SRAM; Blackwell sm_120/sm_121 safe!)."""
         pid = tl.program_id(0)
         n_progs = tl.num_programs(0)
         num_tiles = tl.cdiv(N, BLOCK_N)
@@ -1181,9 +1181,15 @@ if HAS_TRITON:
         ce_scale = (d_loss + d_ce) / denom
         z2_scale = (2.0 * z_coef * d_loss) / denom
 
-        offs_vm = tl.arange(0, 256)
+        offs_v0 = tl.arange(0, 64)
+        offs_v1 = 64 + tl.arange(0, 64)
+        offs_v2 = 128 + tl.arange(0, 64)
+        offs_v3 = 192 + tl.arange(0, 64)
         offs_vt = 256 + tl.arange(0, 16)
-        mask_vm = offs_vm < V
+        mask_v0 = offs_v0 < V
+        mask_v1 = offs_v1 < V
+        mask_v2 = offs_v2 < V
+        mask_v3 = offs_v3 < V
         mask_vt = offs_vt < V
 
         for tile_id in range(pid, num_tiles, n_progs):
@@ -1196,49 +1202,13 @@ if HAS_TRITON:
                 valid = mask_n
 
             lse = tl.load(LSE_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
-
-            z_main = tl.zeros((BLOCK_N, 256), dtype=tl.float32)
-            z_tail = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
-            for d0 in range(0, D, BLOCK_D):
-                offs_d = d0 + tl.arange(0, BLOCK_D)
-                mask_d = offs_d < D
-                h_c = tl.load(
-                    H_ptr + offs_n[:, None] * stride_hn + offs_d[None, :] * stride_hd,
-                    mask=mask_n[:, None] & mask_d[None, :],
-                    other=0.0,
-                )
-                wm_c = tl.load(
-                    W_ptr + offs_vm[:, None] * stride_wv + offs_d[None, :] * stride_wd,
-                    mask=mask_vm[:, None] & mask_d[None, :],
-                    other=0.0,
-                )
-                z_main = tl.dot(h_c, tl.trans(wm_c), z_main)
-                if V > 256:
-                    wt_c = tl.load(
-                        W_ptr + offs_vt[:, None] * stride_wv + offs_d[None, :] * stride_wd,
-                        mask=mask_vt[:, None] & mask_d[None, :],
-                        other=0.0,
-                    )
-                    z_tail = tl.dot(h_c, tl.trans(wt_c), z_tail)
-
-            oh_m = (offs_vm[None, :] == y[:, None]) & mask_vm[None, :]
-            oh_t = (offs_vt[None, :] == y[:, None]) & mask_vt[None, :]
             prob_mult = ce_scale + z2_scale * lse
-            vm_2d = valid[:, None] & mask_vm[None, :]
-            vt_2d = valid[:, None] & mask_vt[None, :]
 
-            g_main = tl.where(
-                vm_2d,
-                tl.exp(z_main - lse[:, None]) * prob_mult[:, None] - tl.where(oh_m, ce_scale, 0.0),
-                0.0,
-            )
-            g_tail = tl.where(
-                vt_2d,
-                tl.exp(z_tail - lse[:, None]) * prob_mult[:, None] - tl.where(oh_t, ce_scale, 0.0),
-                0.0,
-            )
-
-            # High-precision TF32 Tensor Core dgrad & wgrad (preserves full FP32 exponent + 10-bit mantissa!)
+            z0 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            z1 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            z2 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            z3 = tl.zeros((BLOCK_N, 64), dtype=tl.float32)
+            zt = tl.zeros((BLOCK_N, 16), dtype=tl.float32)
             for d0 in range(0, D, BLOCK_D):
                 offs_d = d0 + tl.arange(0, BLOCK_D)
                 mask_d = offs_d < D
@@ -1246,44 +1216,60 @@ if HAS_TRITON:
                     H_ptr + offs_n[:, None] * stride_hn + offs_d[None, :] * stride_hd,
                     mask=mask_n[:, None] & mask_d[None, :],
                     other=0.0,
-                ).to(tl.float32)
-                wm_c = tl.load(
-                    W_ptr + offs_vm[:, None] * stride_wv + offs_d[None, :] * stride_wd,
-                    mask=mask_vm[:, None] & mask_d[None, :],
-                    other=0.0,
-                ).to(tl.float32)
+                )
+                w0 = tl.load(W_ptr + offs_v0[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v0[:, None] & mask_d[None, :], other=0.0)
+                z0 = tl.dot(h_c, tl.trans(w0), z0)
+                w1 = tl.load(W_ptr + offs_v1[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v1[:, None] & mask_d[None, :], other=0.0)
+                z1 = tl.dot(h_c, tl.trans(w1), z1)
+                w2 = tl.load(W_ptr + offs_v2[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v2[:, None] & mask_d[None, :], other=0.0)
+                z2 = tl.dot(h_c, tl.trans(w2), z2)
+                w3 = tl.load(W_ptr + offs_v3[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v3[:, None] & mask_d[None, :], other=0.0)
+                z3 = tl.dot(h_c, tl.trans(w3), z3)
+                if V > 256:
+                    wt = tl.load(W_ptr + offs_vt[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_vt[:, None] & mask_d[None, :], other=0.0)
+                    zt = tl.dot(h_c, tl.trans(wt), zt)
 
-                dh_c = tl.dot(g_main, wm_c, input_precision="tf32")
-                dwm_prev = tl.load(
-                    DW_part_ptr + pid * stride_dwp + offs_vm[:, None] * stride_dwv + offs_d[None, :] * stride_dwd,
-                    mask=mask_vm[:, None] & mask_d[None, :],
+            g0 = tl.where(valid[:, None] & mask_v0[None, :], tl.exp(z0 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v0[None, :] == y[:, None]) & mask_v0[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            g1 = tl.where(valid[:, None] & mask_v1[None, :], tl.exp(z1 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v1[None, :] == y[:, None]) & mask_v1[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            g2 = tl.where(valid[:, None] & mask_v2[None, :], tl.exp(z2 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v2[None, :] == y[:, None]) & mask_v2[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            g3 = tl.where(valid[:, None] & mask_v3[None, :], tl.exp(z3 - lse[:, None]) * prob_mult[:, None] - tl.where((offs_v3[None, :] == y[:, None]) & mask_v3[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+            gt = tl.where(valid[:, None] & mask_vt[None, :], tl.exp(zt - lse[:, None]) * prob_mult[:, None] - tl.where((offs_vt[None, :] == y[:, None]) & mask_vt[None, :], ce_scale, 0.0), 0.0).to(tl.bfloat16)
+
+            # BF16 Tensor Core dgrad & wgrad with FP32 accumulators over 64-wide V subtiles (<=40 KiB SRAM, 2x TC throughput!)
+            for d0 in range(0, D, BLOCK_D):
+                offs_d = d0 + tl.arange(0, BLOCK_D)
+                mask_d = offs_d < D
+                h_c = tl.load(
+                    H_ptr + offs_n[:, None] * stride_hn + offs_d[None, :] * stride_hd,
+                    mask=mask_n[:, None] & mask_d[None, :],
                     other=0.0,
                 )
-                dwm_new = tl.dot(tl.trans(g_main), h_c, dwm_prev, input_precision="tf32")
-                tl.store(
-                    DW_part_ptr + pid * stride_dwp + offs_vm[:, None] * stride_dwv + offs_d[None, :] * stride_dwd,
-                    dwm_new,
-                    mask=mask_vm[:, None] & mask_d[None, :],
-                )
+
+                w0 = tl.load(W_ptr + offs_v0[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v0[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g0, w0, out_dtype=tl.float32)
+                dw0_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v0[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v0[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v0[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g0), h_c, dw0_p, out_dtype=tl.float32), mask=mask_v0[:, None] & mask_d[None, :])
+
+                w1 = tl.load(W_ptr + offs_v1[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v1[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g1, w1, dh_c, out_dtype=tl.float32)
+                dw1_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v1[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v1[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v1[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g1), h_c, dw1_p, out_dtype=tl.float32), mask=mask_v1[:, None] & mask_d[None, :])
+
+                w2 = tl.load(W_ptr + offs_v2[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v2[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g2, w2, dh_c, out_dtype=tl.float32)
+                dw2_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v2[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v2[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v2[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g2), h_c, dw2_p, out_dtype=tl.float32), mask=mask_v2[:, None] & mask_d[None, :])
+
+                w3 = tl.load(W_ptr + offs_v3[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_v3[:, None] & mask_d[None, :], other=0.0)
+                dh_c = tl.dot(g3, w3, dh_c, out_dtype=tl.float32)
+                dw3_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_v3[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_v3[:, None] & mask_d[None, :], other=0.0)
+                tl.store(DW_part_ptr + pid * stride_dwp + offs_v3[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(g3), h_c, dw3_p, out_dtype=tl.float32), mask=mask_v3[:, None] & mask_d[None, :])
 
                 if V > 256:
-                    wt_c = tl.load(
-                        W_ptr + offs_vt[:, None] * stride_wv + offs_d[None, :] * stride_wd,
-                        mask=mask_vt[:, None] & mask_d[None, :],
-                        other=0.0,
-                    ).to(tl.float32)
-                    dh_c = tl.dot(g_tail, wt_c, dh_c, input_precision="tf32")
-                    dwt_prev = tl.load(
-                        DW_part_ptr + pid * stride_dwp + offs_vt[:, None] * stride_dwv + offs_d[None, :] * stride_dwd,
-                        mask=mask_vt[:, None] & mask_d[None, :],
-                        other=0.0,
-                    )
-                    dwt_new = tl.dot(tl.trans(g_tail), h_c, dwt_prev, input_precision="tf32")
-                    tl.store(
-                        DW_part_ptr + pid * stride_dwp + offs_vt[:, None] * stride_dwv + offs_d[None, :] * stride_dwd,
-                        dwt_new,
-                        mask=mask_vt[:, None] & mask_d[None, :],
-                    )
+                    wt = tl.load(W_ptr + offs_vt[:, None] * stride_wv + offs_d[None, :] * stride_wd, mask=mask_vt[:, None] & mask_d[None, :], other=0.0)
+                    dh_c = tl.dot(gt, wt, dh_c, out_dtype=tl.float32)
+                    dwt_p = tl.load(DW_part_ptr + pid * stride_dwp + offs_vt[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, mask=mask_vt[:, None] & mask_d[None, :], other=0.0)
+                    tl.store(DW_part_ptr + pid * stride_dwp + offs_vt[:, None] * stride_dwv + offs_d[None, :] * stride_dwd, tl.dot(tl.trans(gt), h_c, dwt_p, out_dtype=tl.float32), mask=mask_vt[:, None] & mask_d[None, :])
 
                 tl.store(
                     DH_ptr + offs_n[:, None] * stride_dhn + offs_d[None, :] * stride_dhd,
@@ -1329,7 +1315,7 @@ class _FusedByteLinearCEZLossFn(torch.autograd.Function):
             hc = h2.contiguous()
             wc = w.contiguous()
             yc = y.contiguous()
-            BLOCK_N, BLOCK_D = 64, 64
+            BLOCK_N, BLOCK_D = 32, 64
             n_tiles = triton.cdiv(N, BLOCK_N)
             lse = torch.empty((N,), device=hc.device, dtype=torch.float32)
             ce_part = torch.empty((n_tiles,), device=hc.device, dtype=torch.float32)
@@ -1341,7 +1327,7 @@ class _FusedByteLinearCEZLossFn(torch.autograd.Function):
                 hc.stride(0), hc.stride(1), wc.stride(0), wc.stride(1),
                 ctx.ign1, ctx.ign2,
                 has_ignore=ctx.has_ignore,
-                BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, num_warps=4,
+                BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, num_warps=4, num_stages=1,
             )
             ce_sum = ce_part.sum()
             zl_sum = zl_part.sum()
@@ -1351,14 +1337,15 @@ class _FusedByteLinearCEZLossFn(torch.autograd.Function):
             ce_loss = (ce_sum / denom).detach()
             return tot_loss, ce_loss
 
-        # Exact memory-bounded tiled forward (no autograd graph retained across tiles!)
+        # Exact memory-bounded tiled forward in FP32 logits (matches backward logit precision exactly!)
         ce_acc = h2.new_zeros((), dtype=torch.float32)
         zl_acc = h2.new_zeros((), dtype=torch.float32)
         den_acc = h2.new_zeros((), dtype=torch.float32)
+        wf = w.float()
         for i in range(0, N, tile_size):
-            ht = h2[i : i + tile_size]
-            yt = y[i : i + tile_size]
-            logits = F.linear(ht, w).float()
+            ht = h2[i : i + tile_size].float()
+            yt = y[i : i + tile_size].long()
+            logits = F.linear(ht, wf)
             lse_t = torch.logsumexp(logits, dim=-1)
             if has_ignore:
                 valid = (yt != ign1) & (yt != ign2)
@@ -1386,7 +1373,8 @@ class _FusedByteLinearCEZLossFn(torch.autograd.Function):
             V = wc.size(0)
             BLOCK_N, BLOCK_D = 64, 64
             n_tiles = triton.cdiv(N, BLOCK_N)
-            n_workers = min(n_tiles, 64)
+            # Keep DW_part compact (~12-19 MB) so it stays L2-resident on both GB10 (24 MB) and PRO 6000 (96 MB)
+            n_workers = min(n_tiles, 32 if D >= 384 else 48)
             dh = torch.empty_like(hc)
             dw_part = torch.zeros((n_workers, V, D), device=hc.device, dtype=torch.float32)
             dl_c = d_loss.detach().to(torch.float32).contiguous()
@@ -1399,7 +1387,7 @@ class _FusedByteLinearCEZLossFn(torch.autograd.Function):
                 dw_part.stride(0), dw_part.stride(1), dw_part.stride(2),
                 ctx.z_coef, ctx.ign1, ctx.ign2,
                 has_ignore=ctx.has_ignore,
-                BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, num_warps=4,
+                BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, num_warps=4, num_stages=1,
             )
             dw = dw_part.sum(dim=0).to(wc.dtype)
             return dh, dw, None, None, None, None, None, None
@@ -1417,8 +1405,8 @@ class _FusedByteLinearCEZLossFn(torch.autograd.Function):
         wf = w.float()
         for i in range(0, N, tile_size):
             ht = h2[i : i + tile_size].float()
-            yt = y[i : i + tile_size]
-            logits = ht @ wf.t()
+            yt = y[i : i + tile_size].long()
+            logits = F.linear(ht, wf)
             lse_t = torch.logsumexp(logits, dim=-1, keepdim=True)
             probs = torch.exp(logits - lse_t)
             if ctx.has_ignore:
