@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "byteweave"
-version = "0.1.0"
-description = "ByteWeave: Tokenizer-Free 2-Stage Dynamic H-Net x Gated DeltaNet / Sparse MoE x GDN-Preserving MoD x Varlen JEPA"
+version = "0.2.0"
+description = "ByteWeave: Tokenizer-Free 2-Stage Dynamic H-Net x Gated DeltaNet / Sparse MoE x GDN-Preserving MoD x Varlen JEPA x Multi-Rate Cache"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

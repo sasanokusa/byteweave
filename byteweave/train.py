@@ -1,9 +1,12 @@
-"""Production high-throughput trainer for ByteWeave (Carbon-Audited).
+"""Production high-throughput trainer for ByteWeave (Carbon & V6 Audited).
 
-All P0/P1/P2 audit fixes integrated:
+All P0/P1/P2 & V6 optimizations integrated:
 - Zero mid-step `.item()` syncs (pure 0-D GPU scalar accumulation across all microsteps; synced only at log).
-- Exact consumed-cursor checkpoint resume + pre-prefetcher WSD weight init + lock-safe `set_weights`.
-- Supports `--preset {2b-h2, 2b-h2-fast, 2b-h1, tiny}`.
+- Zero-HBM-mutation global FP32 gradient norm + scale (`compute_grad_norm_and_scale` absorbed into `opt.step`),
+  plus optional `+0 GB` VRAM `SRGradAccumulator` (`--sr_grad_accum`) eliminating BF16 RNE micro-step swamping.
+- Split-GateUp Batched Triton SYRK + 4-step Chebyshev-L8 Muon (`--ns_mode cheb4_l8`).
+- Background pinned-ring prefetcher with optional CPU `cu0` sub-document precomputation (`--isolate_docs`).
+- Supports `--preset {2b-v6, 7.5b-v6, 2b-pareto, 7.5b-pareto, 2b-h2-turbo, 2b-h2, 2b-h2-fast, 2b-h1, tiny}`.
 """
 import argparse
 import gc
@@ -13,7 +16,7 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -27,10 +30,15 @@ from .dataset import (
 )
 from .modeling import (
     AuxLossFreeRouterController,
-    ByteWeaveForCausalLM,
     ByteWeaveConfig,
+    ByteWeaveForCausalLM,
 )
-from .muon import MuonWithAuxAdamW, split_params_for_muon
+from .muon import (
+    MuonWithAuxAdamW,
+    SRGradAccumulator,
+    compute_grad_norm_and_scale,
+    split_params_for_muon,
+)
 
 SAMPLE_PROMPTS = [
     "人工知能と人間の関係について考えると、",
@@ -44,7 +52,14 @@ def clean_state_dict(sd: dict) -> dict:
     return {k.replace("._orig_mod.", "."): v.detach().cpu() for k, v in sd.items()}
 
 
-def lr_wsd_schedule(step: int, total_steps: int, warmup: int, decay_start: int, max_lr: float, min_ratio: float) -> Tuple[float, float]:
+def lr_wsd_schedule(
+    step: int,
+    total_steps: int,
+    warmup: int,
+    decay_start: int,
+    max_lr: float,
+    min_ratio: float,
+) -> Tuple[float, float]:
     if step < warmup:
         return max_lr * (step + 1) / max(warmup, 1), 1.0
     if step < decay_start or decay_start >= total_steps:
@@ -107,7 +122,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--preset",
-        choices=["2b-pareto", "7.5b-pareto", "2b-h2-turbo", "2b-h2", "2b-h2-fast", "2b-h1", "2b-v5-pareto", "7.5b-v5-pareto", "tiny"],
+        choices=[
+            "2b-v6",
+            "2b-v6-pareto",
+            "7.5b-v6",
+            "7.5b-v6-pareto",
+            "2b-pareto",
+            "7.5b-pareto",
+            "2b-h2-turbo",
+            "2b-h2",
+            "2b-h2-fast",
+            "2b-h1",
+            "2b-v5-pareto",
+            "7.5b-v5-pareto",
+            "tiny",
+        ],
         default="2b-pareto",
     )
     ap.add_argument("--stages", type=int, default=0)
@@ -122,6 +151,20 @@ def main():
     ap.add_argument("--mod_capacity", type=float, default=-1.0)
     ap.add_argument("--mod_layers", type=str, default="")
     ap.add_argument("--use_fp8", action="store_true")
+
+    # V6 architectural & optimizer flags (backward-compatible overrides)
+    ap.add_argument("--isolate_docs", action="store_true")
+    ap.add_argument("--utf8_cp_end_prior", action="store_true")
+    ap.add_argument("--causal_seg_pool", action="store_true")
+    ap.add_argument("--ngram_hash_vocab", type=int, default=-1)
+    ap.add_argument("--moe_score_mode", type=str, default="", choices=["", "softmax", "sigmoid", "pre_softmax"])
+    ap.add_argument("--gdn_allow_neg_eigval", action="store_true")
+    ap.add_argument("--jepa_action_cond", action="store_true")
+    ap.add_argument("--sac_local_shells", action="store_true")
+    ap.add_argument("--sr_grad_accum", action="store_true")
+    ap.add_argument("--ns_mode", type=str, default="cheb4_l8", choices=["cheb4_l8", "jordan5"])
+    ap.add_argument("--no_split_gate_up", action="store_true")
+    ap.add_argument("--speculative_k", type=int, default=6)
 
     ap.add_argument("--data_root", type=str, default=os.environ.get("BYTEWEAVE_DATA_ROOT", "./data"))
     ap.add_argument("--synth_edu_dir", type=str, default=os.environ.get("BYTEWEAVE_SYNTH_EDU_DIR", ""))
@@ -166,7 +209,11 @@ def main():
         torch.set_float32_matmul_precision("high")
         torch._dynamo.config.cache_size_limit = 64
 
-    if args.preset == "2b-h2":
+    if args.preset in ("2b-v6", "2b-v6-pareto"):
+        cfg = ByteWeaveConfig.preset_2b_v6_pareto()
+    elif args.preset in ("7.5b-v6", "7.5b-v6-pareto"):
+        cfg = ByteWeaveConfig.preset_7_5b_v6_pareto()
+    elif args.preset == "2b-h2":
         cfg = ByteWeaveConfig.preset_2b_h2()
     elif args.preset == "2b-h2-turbo":
         cfg = ByteWeaveConfig.preset_2b_h2_turbo()
@@ -203,6 +250,22 @@ def main():
         cfg.mod_layers = args.mod_layers
     if args.use_fp8:
         cfg.use_fp8 = True
+    if args.isolate_docs:
+        cfg.isolate_docs = True
+    if args.utf8_cp_end_prior:
+        cfg.utf8_cp_end_prior = True
+    if args.causal_seg_pool:
+        cfg.causal_seg_pool = True
+    if args.ngram_hash_vocab >= 0:
+        cfg.ngram_hash_vocab = args.ngram_hash_vocab
+    if args.moe_score_mode:
+        cfg.moe_score_mode = args.moe_score_mode
+    if args.gdn_allow_neg_eigval:
+        cfg.gdn_allow_neg_eigval = True
+    if args.jepa_action_cond:
+        cfg.jepa_action_cond = True
+    if args.sac_local_shells:
+        cfg.sac_local_shells = True
     cfg.z_loss_coef = args.z_loss
     base_jepa_weight = float(cfg.jepa_weight)
 
@@ -219,7 +282,8 @@ def main():
         f"active={pstats['active']/1e6:.2f}M (backbone={pstats['backbone_total']/1e9:.4f}B, "
         f"shell={pstats['shell_total']/1e6:.2f}M, d0={cfg.d0} {cfg.n_enc0}+{cfg.n_dec0}L, "
         f"d1={cfg.d1 if cfg.stages==2 else 0} {cfg.n_enc1}+{cfg.n_dec1}L, "
-        f"target_bpc={cfg.target_bpc0 * (cfg.target_bpc1 if cfg.stages==2 else 1.0):.2f})",
+        f"target_bpc={cfg.target_bpc0 * (cfg.target_bpc1 if cfg.stages==2 else 1.0):.2f}, "
+        f"isolate_docs={cfg.isolate_docs}, pool={'2slot' if cfg.causal_seg_pool else '1tok'})",
         flush=True,
     )
 
@@ -267,9 +331,18 @@ def main():
         muon_p, adam_d, adam_nd,
         lr=args.lr, adam_lr_scale=args.adam_lr_scale, weight_decay=args.wd,
         muon_momentum_bf16=True, compile_ns=(args.compile and dev == "cuda"),
+        split_gate_up=(not args.no_split_gate_up),
+        ns_mode=args.ns_mode,
+        use_syrk=True,
+    )
+    sr_accum: Optional[SRGradAccumulator] = (
+        SRGradAccumulator(model, seed=args.seed + 7919)
+        if (args.sr_grad_accum and dtype == torch.bfloat16 and accum > 1)
+        else None
     )
     print(
-        f"[opt] Batched Muon+ForeachAdamW: muon={sum(p.numel() for p in muon_p)/1e6:.1f}M, "
+        f"[opt] Batched Muon({args.ns_mode}, split_gu={not args.no_split_gate_up}, sr_accum={sr_accum is not None})+ForeachAdamW: "
+        f"muon={sum(p.numel() for p in muon_p)/1e6:.1f}M, "
         f"adam_decay={sum(p.numel() for p in adam_d)/1e6:.2f}M, "
         f"adam_nodecay={sum(p.numel() for p in adam_nd)/1e6:.2f}M",
         flush=True,
@@ -311,7 +384,9 @@ def main():
         print(f"[compile] Compiling hot paths (mode={args.compile_mode}) ...", flush=True)
         model.compile_hot_paths(mode=args.compile_mode)
 
-    prefetcher = AsyncPinnedBytePrefetcher(train_ds, args.micro_bs, prefetch=4, pin=(dev == "cuda"))
+    prefetcher = AsyncPinnedBytePrefetcher(
+        train_ds, args.micro_bs, prefetch=4, pin=(dev == "cuda"), precompute_doc_cu=cfg.isolate_docs
+    )
     metrics_path = os.path.join(args.out, "metrics.jsonl")
 
     t_run_start = time.perf_counter()
@@ -337,11 +412,13 @@ def main():
             for pg in opt.param_groups:
                 pg["lr"] = lr
             if base_jepa_weight > 0.0:
-                # Anneal JEPA weight during WSD decay (e.g. 0.05 -> 0.01) so final steps prioritize exact byte CE (Carbon C)
                 cfg.jepa_weight = base_jepa_weight * (0.2 + 0.8 * decay_factor)
 
             t_step0 = time.perf_counter()
-            opt.zero_grad(set_to_none=True)
+            if sr_accum is not None:
+                sr_accum.zero_grad()
+            else:
+                opt.zero_grad(set_to_none=True)
 
             # Pure 0-D GPU scalar accumulators — ZERO mid-step .item() syncs (P1-1.2)!
             ce_gpu = torch.zeros((), device=dev, dtype=torch.float32)
@@ -353,14 +430,17 @@ def main():
 
             for _ in range(accum):
                 batch_u8, stoks = prefetcher.next_batch()
+                doc_cu_host = prefetcher.last_doc_cu
                 step_src_toks += stoks
                 batch_dev = batch_u8.to(device=dev, non_blocking=True)
+                doc_cu_dev = doc_cu_host.to(device=dev, non_blocking=True) if doc_cu_host is not None else None
                 out = model(
                     batch_dev[:, :-1],
                     targets=batch_dev[:, 1:],
                     compute_aux=True,
                     use_compiled_ce=(args.compile and dev == "cuda"),
                     has_pad=False,
+                    doc_cu0=doc_cu_dev,
                 )
                 (out["loss"] / accum).backward()
                 ce_gpu.add_(out["ce"].detach())
@@ -369,8 +449,10 @@ def main():
                 bpc0_sum += float(out["bpc0"])
                 bpc1_sum += float(out["bpc1"])
 
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            opt.step()
+            if sr_accum is not None:
+                sr_accum.finalize_to_grads()
+            grad_norm, clip_scale = compute_grad_norm_and_scale(model.parameters(), args.grad_clip)
+            opt.step(grad_scale=clip_scale)
             moe_stat = router_ctrl.step(decay_factor=decay_factor)
 
             bytes_seen += step_bytes
@@ -407,6 +489,7 @@ def main():
                 rat_avg = rat_gpu.item() / accum
                 bpb = ce_avg / math.log(2.0)
                 bpc = bpc_sum / accum
+                gn_val = float(grad_norm.item())
                 vram = (torch.cuda.max_memory_allocated() / 1e9) if dev == "cuda" else 0.0
                 eta_d = max(0.0, (args.total_bytes - bytes_seen) / max(win_bytes / dt, 1.0) / 86400.0)
                 rec = {
@@ -423,7 +506,7 @@ def main():
                     "bpe_tok_s": round(bpe_tok_s, 0),
                     "btok_day": round(btok_day, 2),
                     "lr": lr,
-                    "gnorm": round(float(grad_norm), 3),
+                    "gnorm": round(gn_val, 3),
                     "vram_gb": round(vram, 1),
                     **moe_stat,
                 }
@@ -434,7 +517,7 @@ def main():
                     f"step {next_step:6d}/{total_steps} | {bytes_seen/1e9:6.3f}GB ({src_tokens_seen/1e9:5.2f}B tok) | "
                     f"BPB={bpb:.4f} rat={rat_avg:.3f} B/chk={bpc_str} | "
                     f"{kb_s:6.1f} KB/s ({bpe_tok_s/1e3:5.1f}k tok/s = {btok_day:.2f}B/d, ETA {eta_d:.1f}d) | "
-                    f"lr={lr:.2e} gn={float(grad_norm):.2f} moe={moe_stat['moe_max_load']:.2f}x/d{moe_stat['moe_dead']} "
+                    f"lr={lr:.2e} gn={gn_val:.2f} moe={moe_stat['moe_max_load']:.2f}x/d{moe_stat['moe_dead']} "
                     f"VRAM={vram:.1f}GB",
                     flush=True,
                 )
@@ -445,17 +528,18 @@ def main():
 
             if val_suite is not None and args.eval_every > 0 and (next_step % args.eval_every == 0):
                 ev_t0 = time.perf_counter()
-                model._swap_eager(True)
-                try:
-                    ev = val_suite.evaluate(
-                        model, device=dev, batch_size=min(args.micro_bs, 16),
-                        max_windows_per_domain=args.eval_windows,
-                    )
-                    jbl = {}
-                    if args.jblimp_every > 0 and (next_step % args.jblimp_every == 0) and args.jblimp_path and os.path.exists(args.jblimp_path):
+                # FixedByteEvalSuite uses constant (B, 4096) shapes -> keep compiled Backbone/LocalStacks active!
+                ev = val_suite.evaluate(
+                    model, device=dev, batch_size=min(args.micro_bs, 16),
+                    max_windows_per_domain=args.eval_windows,
+                )
+                jbl = {}
+                if args.jblimp_every > 0 and (next_step % args.jblimp_every == 0) and args.jblimp_path and os.path.exists(args.jblimp_path):
+                    model._swap_eager(True)
+                    try:
                         jbl = evaluate_jblimp_bytes(model, args.jblimp_path, device=dev, batch_size=32)
-                finally:
-                    model._swap_eager(False)
+                    finally:
+                        model._swap_eager(False)
                 ov = ev.get("_overall", {})
                 jbl_str = f"JBLiMP={jbl['acc']:.2%}" if jbl else ""
                 print(
@@ -465,7 +549,9 @@ def main():
                     flush=True,
                 )
                 for p_txt in SAMPLE_PROMPTS[:2]:
-                    gen = model.generate_text(p_txt, max_new_bytes=96, temperature=0.8)
+                    gen = model.generate_text(
+                        p_txt, max_new_bytes=96, temperature=0.8, use_cache=True, speculative_k=args.speculative_k
+                    )
                     print(f"  [gen] {p_txt!r} -> {gen!r}", flush=True)
                 with open(metrics_path, "a", encoding="utf-8") as mf:
                     mf.write(json.dumps({"eval_step": next_step, "val": ev, "jblimp": jbl}, ensure_ascii=False) + "\n")
@@ -492,14 +578,12 @@ def main():
 
         save_checkpoint(args.out, "latest", model, opt, router_ctrl, prefetcher, next_step, bytes_seen, src_tokens_seen, cfg)
         if val_suite is not None:
-            model._swap_eager(True)
-            try:
-                ev = val_suite.evaluate(model, device=dev, batch_size=min(args.micro_bs, 16), max_windows_per_domain=args.eval_windows)
-            finally:
-                model._swap_eager(False)
+            ev = val_suite.evaluate(model, device=dev, batch_size=min(args.micro_bs, 16), max_windows_per_domain=args.eval_windows)
             ov = ev.get("_overall", {})
             print(f"[final_eval] AVG={ov.get('bpb', 0):.4f} JA={ov.get('ja_bpb', 0):.4f} EN={ov.get('en_bpb', 0):.4f} CODE={ov.get('code_bpb', 0):.4f}", flush=True)
     finally:
+        if sr_accum is not None:
+            sr_accum.remove()
         prefetcher.close()
 
 

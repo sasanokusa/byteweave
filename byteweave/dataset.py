@@ -1,12 +1,10 @@
 """Ultra-fast C++ OpenMP multi-domain byte dataset & evaluation suite for ByteWeave.
 
-Carbon-audited fixes applied:
+Carbon & V6 upgrades applied:
 - Per-epoch deterministic phase jitter in `_DomainByteStream` eliminates the 28% Japanese shard dead zone.
-- `AsyncPinnedBytePrefetcher` tracks exact consumed cursor state (zero 5-batch drift on resume) and
-  exposes lock-guarded `set_weights()` (zero WSD race).
-- Fixed Python fallback `shard_idx` snapshotting & UTF-8 continuation skip.
-- Exact window-level UTF-8 char counting for BPC in `FixedByteEvalSuite`, and `:256` vocab slicing in
-  `evaluate_jblimp_bytes`.
+- Pre-allocated pinned `uint8` ring buffer in `AsyncPinnedBytePrefetcher` eliminates per-batch `malloc` +
+  `cudaHostRegister` (`pin_memory()`) overhead, with optional background CPU `cu0` sub-document precomputation.
+- Length-sorted + `has_pad=True` `evaluate_jblimp_bytes` suppresses `PAD_BYTE` chunk spawns and cuts eval padding.
 """
 import copy
 import ctypes
@@ -68,6 +66,23 @@ REFINED_WEIGHTS_DECAY: Dict[str, float] = {
     "code_olmo": 0.060,
     "textbook_en": 0.070,
 }
+
+
+def build_subdoc_cu_seqlens(byte_ids: torch.Tensor, eos_byte: int = EOS_BYTE) -> torch.Tensor:
+    """Build exact sub-document `cu_seqlens` (int32) splitting each row `(B, L)` right after `eos_byte`.
+
+    Guarantees zero cross-document leakage across Conv4, SWA, Gated DeltaNet recurrent state, Full Attention,
+    and RoPE positions (`pos=0` at every document start) with zero padding overhead.
+    """
+    B, L = byte_ids.shape
+    dev = byte_ids.device
+    is_start = torch.zeros((B, L), dtype=torch.bool, device=dev)
+    is_start[:, 0] = True
+    if L > 1:
+        is_start[:, 1:] = (byte_ids[:, :-1] == int(eos_byte))
+    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).squeeze(-1).to(torch.int32)
+    tail = torch.tensor([B * L], dtype=torch.int32, device=dev)
+    return torch.cat([starts, tail], dim=0)
 
 
 def build_vocab_byte_table(tokenizer_json_path: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
@@ -221,11 +236,9 @@ class _DomainByteStream:
         h = sum((i + 1) * ord(c) for i, c in enumerate(self.name)) % (2**31)
         rng = np.random.default_rng([self.seed, h, self.epoch, self.shard_idx])
         self.order = rng.permutation(n)
-        # Per-epoch random phase offset + per-window micro-jitter eliminates grid dead zones!
         self.phase_jitter = int(rng.integers(0, self.approx_tok_step))
 
     def next_start(self) -> Tuple[int, int, int, int]:
-        """Returns (shard_idx, shard_ptr, shard_len, start_tok_offset)."""
         if self.pos >= len(self.order):
             self.shard_idx += 1
             self.pos = 0
@@ -278,7 +291,6 @@ class FastMultiDomainByteDataset:
         self.vocab_size = int(len(self.vocab_off))
         self.lib = load_cpp_decoder(so_dir=so_dir)
 
-        # Use tighter 5.2 B/tok stride for JA-heavy domains and 4.2 B/tok overall with per-epoch jitter
         self.streams: Dict[str, _DomainByteStream] = {}
         dom_root = os.path.join(data_root, "domains")
         extra_dirs = extra_domain_dirs or {}
@@ -303,7 +315,6 @@ class FastMultiDomainByteDataset:
         self._batches_served = 0
 
     def evict_page_cache(self):
-        """Evict Linux mmap page cache of 45GB shards to keep unified-memory GB10 completely off swap!"""
         if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
             return
         for st in self.streams.values():
@@ -340,7 +351,6 @@ class FastMultiDomainByteDataset:
             buf = bytearray()
             prev_eos = True
             consumed = 0
-            # Skip UTF-8 continuation prefix
             for _ in range(16):
                 if pos >= n_toks:
                     break
@@ -388,7 +398,7 @@ class FastMultiDomainByteDataset:
             tot_toks += consumed
         return out, tot_toks
 
-    def next_batch(self, batch_size: int) -> Tuple[torch.Tensor, int]:
+    def next_batch(self, batch_size: int, out_tensor: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, int]:
         out_stride = self.seq_bytes + 1
         dom_choices = self.rng.choice(len(self.names), size=batch_size, p=self.probs)
 
@@ -406,7 +416,11 @@ class FastMultiDomainByteDataset:
                 starts[bi] = s0
                 chosen_streams.append(st)
 
-            buf_t = torch.empty((batch_size, out_stride), dtype=torch.uint8)
+            if out_tensor is not None and out_tensor.shape == (batch_size, out_stride) and out_tensor.dtype == torch.uint8:
+                buf_t = out_tensor
+            else:
+                buf_t = torch.empty((batch_size, out_stride), dtype=torch.uint8)
+
             self.lib.decode_batch_from_shards(
                 ptrs, lens, starts, batch_size, out_stride,
                 ctypes.c_void_p(buf_t.data_ptr()),
@@ -432,7 +446,11 @@ class FastMultiDomainByteDataset:
                 s_idx, _, _, s0 = st.next_start()
                 specs.append((dname, s_idx, s0))
             arr, step_toks = self._decode_python_fallback(specs, out_stride)
-            buf_t = torch.from_numpy(arr)
+            if out_tensor is not None and out_tensor.shape == (batch_size, out_stride) and out_tensor.dtype == torch.uint8:
+                out_tensor.copy_(torch.from_numpy(arr))
+                buf_t = out_tensor
+            else:
+                buf_t = torch.from_numpy(arr)
 
         self.total_bytes_emitted += batch_size * self.seq_bytes
         self.total_src_tokens += step_toks
@@ -502,31 +520,57 @@ class FastMultiDomainByteDataset:
 
 
 class AsyncPinnedBytePrefetcher:
-    """Background thread pre-decoding into pinned RAM with exact consumed-state checkpoint tracking."""
+    """Background thread pre-decoding directly into a pre-registered Pinned RAM ring buffer."""
 
-    def __init__(self, dataset: FastMultiDomainByteDataset, batch_size: int, prefetch: int = 4, pin: bool = True):
+    def __init__(
+        self,
+        dataset: FastMultiDomainByteDataset,
+        batch_size: int,
+        prefetch: int = 4,
+        pin: bool = True,
+        precompute_doc_cu: bool = False,
+    ):
         self.dataset = dataset
         self.batch_size = int(batch_size)
         self.pin = bool(pin and torch.cuda.is_available())
-        self._q: "queue.Queue[Optional[Tuple[torch.Tensor, int, dict]]]" = queue.Queue(maxsize=prefetch)
+        self.precompute_doc_cu = bool(precompute_doc_cu)
+        out_stride = dataset.seq_bytes + 1
+
+        # Pre-allocate pinned ring buffer slots (prefetch + 2 so consumer & producer never collide!)
+        self._n_slots = max(3, int(prefetch) + 2)
+        self._ring: List[torch.Tensor] = []
+        for _ in range(self._n_slots):
+            t = torch.empty((self.batch_size, out_stride), dtype=torch.uint8)
+            if self.pin:
+                t = t.pin_memory()
+            self._ring.append(t)
+
+        self._q: "queue.Queue[Optional[Tuple[torch.Tensor, int, dict, Optional[torch.Tensor]]]]" = queue.Queue(maxsize=prefetch)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._last_consumed_state: dict = dataset.state_dict()
+        self._last_doc_cu: Optional[torch.Tensor] = None
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
     def _worker(self):
+        slot = 0
         while not self._stop.is_set():
+            buf_slot = self._ring[slot]
+            slot = (slot + 1) % self._n_slots
             with self._lock:
                 if self._stop.is_set():
                     break
-                buf, toks = self.dataset.next_batch(self.batch_size)
+                buf, toks = self.dataset.next_batch(self.batch_size, out_tensor=buf_slot)
                 snap = self.dataset.state_dict()
-            if self.pin:
-                buf = buf.pin_memory()
+            doc_cu = None
+            if self.precompute_doc_cu:
+                doc_cu = build_subdoc_cu_seqlens(buf[:, :-1], eos_byte=EOS_BYTE)
+                if self.pin:
+                    doc_cu = doc_cu.pin_memory()
             while not self._stop.is_set():
                 try:
-                    self._q.put((buf, toks, snap), timeout=0.1)
+                    self._q.put((buf, toks, snap, doc_cu), timeout=0.1)
                     break
                 except queue.Full:
                     continue
@@ -534,9 +578,14 @@ class AsyncPinnedBytePrefetcher:
     def next_batch(self) -> Tuple[torch.Tensor, int]:
         item = self._q.get()
         assert item is not None
-        buf, toks, snap = item
+        buf, toks, snap, doc_cu = item
         self._last_consumed_state = snap
+        self._last_doc_cu = doc_cu
         return buf, toks
+
+    @property
+    def last_doc_cu(self) -> Optional[torch.Tensor]:
+        return self._last_doc_cu
 
     def set_weights(self, weights: Dict[str, float]):
         with self._lock:
@@ -605,7 +654,6 @@ class FixedByteEvalSuite:
             for i in range(0, len(starts), batch_size):
                 grp = starts[i : i + batch_size]
                 x_np = np.stack([b[s : s + L + 1] for s in grp])
-                # Exact UTF-8 character count on the exact evaluated target bytes!
                 n_chars += int(((x_np[:, 1:] & 0xC0) != 0x80).sum())
                 x = torch.from_numpy(x_np).to(device=device, dtype=torch.long)
                 out = model(x[:, :-1], targets=x[:, 1:], compute_aux=False, use_compiled_ce=False)
@@ -659,20 +707,24 @@ def evaluate_jblimp_bytes(
         seqs.append(g)
         seqs.append(b)
 
-    lps: List[List[float]] = []
-    for i in range(0, len(seqs), batch_size):
-        part = seqs[i : i + batch_size]
-        L = max(len(s) for s in part)
+    # Sort sequences by length to minimize right-padding waste, then restore exact original order!
+    indexed_seqs = sorted(enumerate(seqs), key=lambda kv: len(kv[1]))
+    lps: List[Optional[List[float]]] = [None] * len(seqs)
+
+    for i in range(0, len(indexed_seqs), batch_size):
+        part = indexed_seqs[i : i + batch_size]
+        raw_max = max(len(s) for _, s in part)
+        # Bucket padded length to multiples of 32 bytes (+1 for target shift)
+        L = ((raw_max + 31) // 32) * 32
         ids = torch.full((len(part), L), PAD_BYTE, dtype=torch.long, device=device)
-        for j, s in enumerate(part):
+        for j, (_, s) in enumerate(part):
             ids[j, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
-        out = model(ids[:, :-1], targets=None, compute_aux=False, use_compiled_ce=False)
-        # Slice to valid byte vocab [0..255] so untrained PAD/BOS slots cannot steal mass!
+        out = model(ids[:, :-1], targets=None, compute_aux=False, use_compiled_ce=False, has_pad=True)
         logits = out["logits"][..., :256].float()
         tgt = ids[:, 1:].clamp(max=255)
         lp = torch.nn.functional.log_softmax(logits, dim=-1).gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
-        for j, s in enumerate(part):
-            lps.append(lp[j, : len(s) - 1].tolist())
+        for j, (orig_idx, s) in enumerate(part):
+            lps[orig_idx] = lp[j, : len(s) - 1].tolist()
 
     def judge(a: float, b: float) -> float:
         return 1.0 if a > b else (0.5 if a == b else 0.0)
@@ -680,6 +732,7 @@ def evaluate_jblimp_bytes(
     corr = corr_eos = corr_mean = 0.0
     for i in range(len(pairs)):
         g, b = lps[2 * i], lps[2 * i + 1]
+        assert g is not None and b is not None
         corr += judge(sum(g[:-1]), sum(b[:-1]))
         corr_eos += judge(sum(g), sum(b))
         corr_mean += judge(sum(g[:-1]) / max(len(g) - 1, 1), sum(b[:-1]) / max(len(b) - 1, 1))
