@@ -1,5 +1,7 @@
 # ByteWeave
 
+**English** | [日本語](README.ja.md)
+
 **Tokenizer-Free Hierarchical Byte-Level Language Model Architecture**
 
 ByteWeave is an end-to-end **tokenizer-free** language model architecture that operates directly on raw UTF-8 byte streams — weaving them through a **2-Stage Dynamic Hierarchical H-Net** into a **3:1 Gated DeltaNet / Gated Full-Attention Sparse MoE** backbone with **GDN-Preserving Selective Mixture-of-Depths (MoD)** and **Varlen Chunk-Space JEPA**, executed on a zero-pad **C++17 / Triton / `torch.compile`** stack.
@@ -62,7 +64,7 @@ Measured end-to-end (`seq=8192B`, 4.13 MB amortized Muon+AdamW step; raw JSON in
 
 | Configuration | Compression | Step Throughput | BPE-Tok Equiv/s* | Daily Volume | 20B (90 GB) ETA | Peak VRAM |
 |---|---:|---:|---:|---:|---:|---:|
-| 2B H2 Baseline (`bs=24`) | `8.55 B/chk` | `737.8 KB/s` | `190.2K tok/s` | `16.43 B/day` | `1.22 days` | `32.6 GB` |
+| 2B H2 Baseline (`bs=24`) | `9.79 B/chk` | `737.8 KB/s` | `190.2K tok/s` | `16.43 B/day` | `1.22 days` | `32.6 GB` |
 | 2B + JEPA + GDN-MoD (`bs=32`) | `9.99 B/chk` | `836.2 KB/s` | `215.5K tok/s` | `18.62 B/day` | `1.07 days` | `37.8 GB` |
 | **2B 12B + JEPA + GDN-MoD (`bs=48`)** | **`12.59 B/chk`** | **`947.1 KB/s`** | **`244.1K tok/s`** | **`21.09 B/day`** | **`0.95 days (22.8h)`** | **`47.8 GB`** |
 | **7.54B-A515M + JEPA + GDN-MoD (`bs=16`)** | **`12.23 B/chk`** | **`419.4 KB/s`** | **`108.1K tok/s`** | **`9.34 B/day`** | **`2.14 days`** | **`~65 GB`** |

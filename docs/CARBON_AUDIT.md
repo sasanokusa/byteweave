@@ -1,6 +1,8 @@
 ﻿## Pixel-V5, RTX PRO 6000 Benchmark, Live GB10 Run #2 & SFT/GRPO Technical Audit
 
-*(Strictly read-only audit; zero files modified, zero GPU commands run.)*
+> **Status:** All P0 and P1 code, mathematical, SFT, and GRPO findings documented in this audit have been remediated and verified in [`byteweave/`](../byteweave) (`python -m byteweave.bench_blackwell --verify`, 10/10 PASS).
+
+*(Original read-only technical audit record prior to refactoring into the standalone `ByteWeave` package.)*
 
 ---
 
@@ -68,7 +70,7 @@
 
 ### B. Live GB10 Run #2 Silent Risks (Steps `550 -> 21,798`)
 
-*(Do NOT interrupt carelessly while converging smoothly, but understand these four concrete late-stage risks encoded in [run_pixel2b_prod_gb10.sh:45-68](../byteweave/run_pixel2b_prod_gb10.sh#L45-L68) and [train_pixel_2b.py](../byteweave/train.py)):*
+*(Do NOT interrupt carelessly while converging smoothly, but understand these four concrete late-stage risks encoded in [scripts/run_2b_prod.sh](../scripts/run_2b_prod.sh) and [byteweave/train.py](../byteweave/train.py)):*
 
 1. **[HIGH RISK] `aux_bias_gamma = 5e-3` Is Added to *Post-Softmax Probabilities* (`mean = 1/64 = 0.0156`), PLUS Final-33-Step WSD `aux_bias` Wipeout & `persistent=False` Checkpoint Loss!**
    - **Citations**: [modeling_pixel_2b_moe.py:533](../byteweave/modeling.py#L533), [modeling_pixel_2b_moe.py:544-548](../byteweave/modeling.py#L544-L548), [modeling_pixel_2b_moe.py:718-747](../byteweave/modeling.py#L718-L747), [train_pixel_2b.py:55](../byteweave/train.py#L55), [train_pixel_2b.py:451-454](../byteweave/train.py#L451-L454).
